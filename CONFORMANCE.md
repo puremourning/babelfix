@@ -84,6 +84,7 @@ in `NextNumIn`, when:
 |---|---|---|
 | Parse errors: empty value, tag out of order, data field misplaced, `NumInGroup` count wrong | 4, 6, 14, 16 | TC 14g, 14j |
 | A group instance not starting with its first field, under `Policy::require_group_delimiter_first` | 15 | TC 14i |
+| An unknown tag inside a group instance ends the group, so the count fails, under `Policy::unknown_tags_close_groups` | 16 | |
 | A field the session reads is missing or malformed (`TestReqID`, `BeginSeqNo`, `EndSeqNo`, `NewSeqNo`, `GapFillFlag`) | 1, 5, 6 | TC 14b |
 | A `ResendRequest` range that cannot be satisfied | 5 | |
 | Gap fill not advancing the sequence number | 5 | TC 10e |

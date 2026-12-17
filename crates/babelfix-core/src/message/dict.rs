@@ -135,6 +135,11 @@ impl Dictionary {
       .map(|m| self.messages[m as usize].name.as_str())
   }
 
+  /// Whether the dictionary defines `tag` at all.
+  pub(crate) fn is_known(&self, tag: u32) -> bool {
+    self.fields.contains_key(&tag)
+  }
+
   pub(crate) fn kind(&self, tag: u32) -> FieldKind {
     self.fields.get(&tag).map_or(FieldKind::Plain, |f| f.kind)
   }

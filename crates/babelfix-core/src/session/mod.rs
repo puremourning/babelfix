@@ -125,6 +125,12 @@ pub struct Policy {
   /// recovers instances whose fields are merely shuffled; see
   /// [`ParseOptions::require_group_delimiter_first`] for its limits.
   pub require_group_delimiter_first: bool,
+  /// A tag the dictionary does not define ends any open repeating group, so
+  /// a custom tag inside an instance ends the group early, and the message is
+  /// rejected for its NumInGroup count (reason 16). Tolerant: keep an
+  /// unknown tag in the group when what follows shows it belongs there; see
+  /// [`ParseOptions::unknown_tags_close_groups`] for the rules.
+  pub unknown_tags_close_groups: bool,
 }
 
 impl Policy {
@@ -133,6 +139,7 @@ impl Policy {
     reject_unknown_msg_types: true,
     validate_strict: true,
     require_group_delimiter_first: true,
+    unknown_tags_close_groups: true,
   };
 
   /// What counterparties get away with in practice is accepted. The default.
@@ -140,12 +147,14 @@ impl Policy {
     reject_unknown_msg_types: false,
     validate_strict: false,
     require_group_delimiter_first: false,
+    unknown_tags_close_groups: false,
   };
 
   /// What the decoder needs to parse under this policy.
   pub fn parse_options(&self) -> ParseOptions {
     ParseOptions {
       require_group_delimiter_first: self.require_group_delimiter_first,
+      unknown_tags_close_groups: self.unknown_tags_close_groups,
     }
   }
 }

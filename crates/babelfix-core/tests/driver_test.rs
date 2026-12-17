@@ -279,3 +279,28 @@ fn the_session_policy_decides_whether_shuffled_group_instances_pass() {
   let reject = String::from_utf8(acceptor.take_wire()).unwrap();
   assert!(reject.contains("|371=447|372=D|373=15|"), "{reject}");
 }
+
+/// Likewise for a custom tag inside a group instance: kept in the group by
+/// default, and under strict conformance it ends the group, failing the count
+/// (reason 16).
+#[test]
+fn the_session_policy_decides_whether_custom_tags_end_groups() {
+  use babelfix_core::session::Policy;
+  let custom = "453=2|448=A|9001=x|447=D|448=B|447=D";
+
+  let (mut initiator, mut acceptor, now) = synchronised();
+  initiator.send(order("tolerated"), now);
+  let bad = with_fields(&initiator.take_wire(), custom);
+  let _ = acceptor.on_bytes(now, &bad);
+  assert_eq!(acceptor.app.app_messages, vec!["tolerated"]);
+
+  let mut config = session();
+  config.policy = Policy::STRICT_CONFORMANCE;
+  let (mut initiator, mut acceptor, now) = synchronised_under(config);
+  initiator.send(order("rejected"), now);
+  let bad = with_fields(&initiator.take_wire(), custom);
+  let _ = acceptor.on_bytes(now, &bad);
+  assert!(acceptor.app.app_messages.is_empty());
+  let reject = String::from_utf8(acceptor.take_wire()).unwrap();
+  assert!(reject.contains("|371=453|372=D|373=16|"), "{reject}");
+}

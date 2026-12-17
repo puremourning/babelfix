@@ -1325,3 +1325,150 @@ fn tolerated_instances_are_still_counted() {
     Some(reject_reason::INCORRECT_NUM_IN_GROUP_COUNT)
   );
 }
+
+// ---------------------------------------------------------------------------
+// Unknown tags inside groups
+// ---------------------------------------------------------------------------
+
+fn keeping_unknown_in_groups(body: &str) -> Result<Message, ParseError> {
+  let mut options = babelfix_core::message::ParseOptions::default();
+  options.unknown_tags_close_groups = false;
+  Message::parse_with(&dict(), frame(body), b'\x01', options)
+}
+
+fn party_raw(msg: &Message, i: usize, tag: u32) -> Option<String> {
+  msg
+    .body()
+    .group(NoPartyIDs)
+    .get(i)
+    .unwrap()
+    .raw(tag)
+    .map(|v| String::from_utf8_lossy(v).into_owned())
+}
+
+/// By default an unknown tag ends the group, so one inside an instance fails
+/// the count.
+#[test]
+fn by_default_an_unknown_tag_inside_an_instance_breaks_the_group() {
+  let e = parse_err("35=D|11=a|453=2|448=A|9001=x|447=D|448=B|55=S");
+  assert_eq!(
+    e.reject_reason,
+    Some(reject_reason::INCORRECT_NUM_IN_GROUP_COUNT)
+  );
+}
+
+/// Rule 1: followed by a field of the same instance, it is in the instance.
+#[test]
+fn an_unknown_tag_followed_by_its_instance_stays_in_it() {
+  let msg =
+    keeping_unknown_in_groups("35=D|11=a|453=2|448=A|9001=x|447=D|448=B|55=S")
+      .unwrap();
+  assert_eq!(msg.body().group(NoPartyIDs).len(), 2);
+  assert_eq!(party_raw(&msg, 0, 9001).as_deref(), Some("x"));
+  assert_eq!(msg.body().raw(9001), None);
+}
+
+/// Rule 1: followed by the next instance's first field, it is in the one
+/// before.
+#[test]
+fn an_unknown_tag_followed_by_the_next_instance_ends_the_one_before() {
+  let msg =
+    keeping_unknown_in_groups("35=D|11=a|453=2|448=A|447=D|9001=x|448=B|55=S")
+      .unwrap();
+  assert_eq!(party_raw(&msg, 0, 9001).as_deref(), Some("x"));
+  assert_eq!(party_raw(&msg, 1, 9001), None);
+}
+
+/// Rule 2: after the last instance, a tag no earlier instance had is the
+/// message's — including after a group of one.
+#[test]
+fn an_unknown_tag_after_the_last_instance_is_the_messages_by_default() {
+  for body in [
+    "35=D|11=a|453=2|448=A|448=B|9001=x|55=S",
+    "35=D|11=a|453=1|448=A|9001=x|55=S",
+  ] {
+    let msg = keeping_unknown_in_groups(body).unwrap();
+    assert_eq!(msg.body().raw(9001), Some(&b"x"[..]), "{body}");
+    let parties = msg.body().group(NoPartyIDs);
+    assert!(parties.iter().all(|p| p.raw(9001).is_none()), "{body}");
+  }
+}
+
+/// Rule 2: a tag an earlier instance had is the last instance's too.
+#[test]
+fn an_unknown_tag_an_earlier_instance_had_stays_in_the_last() {
+  let body = "35=D|11=a|453=2|448=A|9001=x|448=B|9001=y|55=S";
+  let msg = keeping_unknown_in_groups(body).unwrap();
+  assert_eq!(party_raw(&msg, 1, 9001).as_deref(), Some("y"));
+  assert_eq!(msg.body().raw(9001), None);
+  // Wherever it lands, the message re-encodes as it arrived.
+  assert!(piped(&msg).contains("|453=2|448=A|9001=x|448=B|9001=y|55=S|"));
+}
+
+/// A run of unknown tags is placed together: the leading ones an earlier
+/// instance had stay; the rest follow the group.
+#[test]
+fn a_run_of_unknown_tags_splits_where_the_group_stops_knowing_them() {
+  let msg = keeping_unknown_in_groups(
+    "35=D|11=a|453=2|448=A|9001=a|448=B|9001=b|9002=c|55=S",
+  )
+  .unwrap();
+  assert_eq!(party_raw(&msg, 1, 9001).as_deref(), Some("b"));
+  assert_eq!(party_raw(&msg, 1, 9002), None);
+  assert_eq!(msg.body().raw(9002), Some(&b"c"[..]));
+}
+
+/// In nested groups the rules apply at each level: a tag after a nested
+/// group's last instance stays there if an earlier nested instance had it,
+/// and otherwise belongs to the enclosing instance the next field continues.
+#[test]
+fn unknown_tags_in_nested_groups() {
+  let msg = keeping_unknown_in_groups(
+    "35=D|11=a|453=2|448=A|802=2|523=x|9001=p|523=y|9001=q|448=B|55=S",
+  )
+  .unwrap();
+  let parties = msg.body().group(NoPartyIDs);
+  let subs = parties.get(0).unwrap().group(NoPartySubIDs);
+  assert_eq!(subs.get(0).unwrap().raw(9001), Some(&b"p"[..]));
+  assert_eq!(subs.get(1).unwrap().raw(9001), Some(&b"q"[..]));
+
+  let msg = keeping_unknown_in_groups(
+    "35=D|11=a|453=2|448=A|802=2|523=x|523=y|9001=q|448=B|55=S",
+  )
+  .unwrap();
+  let parties = msg.body().group(NoPartyIDs);
+  let subs = parties.get(0).unwrap().group(NoPartySubIDs);
+  assert!(subs.iter().all(|s| s.raw(9001).is_none()));
+  assert_eq!(parties.get(0).unwrap().raw(9001), Some(&b"q"[..]));
+  assert_eq!(parties.len(), 2);
+}
+
+/// Before a group's first instance there is no instance to hold it: the tag
+/// still ends the group.
+#[test]
+fn an_unknown_tag_before_the_first_instance_still_ends_the_group() {
+  let e =
+    keeping_unknown_in_groups("35=D|11=a|453=1|9001=x|448=A|55=S").unwrap_err();
+  assert_eq!(
+    e.reject_reason,
+    Some(reject_reason::INCORRECT_NUM_IN_GROUP_COUNT)
+  );
+}
+
+/// Both tolerances together: shuffled instances with a custom tag in each.
+#[test]
+fn unknown_tags_in_shuffled_instances() {
+  let mut options = babelfix_core::message::ParseOptions::default();
+  options.unknown_tags_close_groups = false;
+  options.require_group_delimiter_first = false;
+  let msg = Message::parse_with(
+    &dict(),
+    frame("35=D|11=a|453=2|447=D|9001=x|448=A|447=D|448=B|9001=y|55=S"),
+    b'\x01',
+    options,
+  )
+  .unwrap();
+  assert_eq!(party_raw(&msg, 0, 9001).as_deref(), Some("x"));
+  assert_eq!(party_raw(&msg, 1, 9001).as_deref(), Some("y"));
+  assert_eq!(party_raw(&msg, 1, tags::PartyID).as_deref(), Some("B"));
+}

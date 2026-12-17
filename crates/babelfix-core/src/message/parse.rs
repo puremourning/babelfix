@@ -11,7 +11,7 @@
 //! | a data field immediately follows its Length (TV §4.2.5) | enforced; its value is exactly Length bytes, SOH and all |
 //! | field order *within* a group instance (TV §4.3.6.3) | not checked: fields join an instance by membership, and an instance starts at its delimiter |
 //! | an instance starts with its delimiter (TV §4.3.6.2) | reason 15, unless [`ParseOptions::require_group_delimiter_first`] is off |
-//! | unknown tags | kept |
+//! | unknown tags | kept; inside a group, see [`ParseOptions::unknown_tags_close_groups`] |
 //! | a tag at most once per message, or per group instance (TV §4.3.2) | not checked; see below |
 //!
 //! Duplicate tags are seen in the wild, whether to tolerate them is a matter of
@@ -64,12 +64,37 @@ pub struct ParseOptions {
   /// `600=A|624=2|600=B`, if the first instance has no 624, the 624 is still
   /// read as the first instance's.
   pub require_group_delimiter_first: bool,
+  /// A tag the dictionary does not define ends any open repeating group, and
+  /// is read as a field of the message (or of the enclosing instance). A
+  /// custom tag inside a group instance therefore ends the group early, and
+  /// the instances after it fail the NumInGroup count (reason 16).
+  ///
+  /// Off, an unknown tag inside a group is placed by what follows it:
+  ///
+  /// 1. a field that continues the current instance, or begins the next:
+  ///    the unknown tag is in the instance;
+  /// 2. a field that ends the group: the unknown tag is in the instance only
+  ///    if an earlier instance of the group had it too, and otherwise follows
+  ///    the group. Custom tags are far more common at the top level, so a tag
+  ///    after a group's last instance is taken to be one unless the group's
+  ///    own instances say otherwise.
+  ///
+  /// A run of unknown tags is placed together, by the field after the run;
+  /// under rule 2 the leading tags an earlier instance had stay in it. In
+  /// nested groups, rule 2 applies at each group the next field ends. An
+  /// unknown tag before a group's first instance has begun still ends it.
+  ///
+  /// Either way the tag is kept, and a message re-encodes to the same bytes:
+  /// only where a read finds it differs. Adding the tag to the dictionary
+  /// removes the guesswork.
+  pub unknown_tags_close_groups: bool,
 }
 
 impl Default for ParseOptions {
   fn default() -> Self {
     Self {
       require_group_delimiter_first: true,
+      unknown_tags_close_groups: true,
     }
   }
 }
@@ -88,6 +113,10 @@ struct Frame {
   /// The member tags the current instance has, when instances are found by
   /// repetition rather than by their delimiter.
   seen: Vec<u32>,
+  /// Unknown tags held in the current instance, and in earlier ones, when
+  /// unknown tags do not close groups.
+  unknown_here: Vec<u32>,
+  unknown_before: Vec<u32>,
 }
 
 struct Parser<'d> {
@@ -105,6 +134,9 @@ struct Parser<'d> {
   body_length: Option<(u64, usize)>,
   /// Where each field's terminating delimiter is, when asked to record them.
   terminators: Option<Vec<usize>>,
+  /// Unknown tags read while a group is open, waiting for the next known tag
+  /// to say where they belong.
+  pending: Vec<Entry>,
 }
 
 impl Message {
@@ -247,6 +279,7 @@ impl<'d> Parser<'d> {
       checksum: None,
       body_length: None,
       terminators: None,
+      pending: Vec::new(),
     }
   }
 
@@ -366,7 +399,12 @@ impl<'d> Parser<'d> {
         off: field_start as u32,
         len: (val_end - val_start) as u32,
       };
-      self.push(entry, value)?;
+      if self.holds(tag, kind) {
+        self.pending.push(entry);
+      } else {
+        self.place_pending(Some(tag))?;
+        self.push(entry, value)?;
+      }
 
       if let Some(t) = &mut self.terminators {
         t.push(val_end);
@@ -383,6 +421,7 @@ impl<'d> Parser<'d> {
     if pos != buf.len() {
       return Err(ParseError::garbled("bytes after CheckSum(10)"));
     }
+    self.place_pending(None)?;
     while !self.stack.is_empty() {
       self.close_group()?;
     }
@@ -637,6 +676,8 @@ impl<'d> Parser<'d> {
             count: 0,
             depth,
             seen: Vec::new(),
+            unknown_here: Vec::new(),
+            unknown_before: Vec::new(),
           });
         }
       }
@@ -689,6 +730,8 @@ impl<'d> Parser<'d> {
     frame.count += 1;
     frame.instance = Some(tape_len);
     frame.seen.clear();
+    let here = std::mem::take(&mut frame.unknown_here);
+    frame.unknown_before.extend(here);
     let depth = frame.depth + 1;
     self.msg.tape.push(Entry {
       kind: Kind::Instance,
@@ -706,6 +749,74 @@ impl<'d> Parser<'d> {
     {
       self.msg.tape[i].len = (len - i) as u32;
     }
+  }
+
+  /// Whether to hold this field back until the next known one says where it
+  /// belongs: an unknown tag, inside a group instance, when unknown tags do
+  /// not close groups.
+  fn holds(&self, tag: u32, kind: Kind) -> bool {
+    !self.options.unknown_tags_close_groups
+      && kind == Kind::Field
+      && self.stack.last().is_some_and(|f| f.instance.is_some())
+      && !self.dict.is_known(tag)
+  }
+
+  /// How many open groups a field with `tag` leaves open: it belongs to the
+  /// innermost group that has it as a member, and ends those inside that.
+  fn groups_kept_by(&self, tag: u32) -> usize {
+    self
+      .stack
+      .iter()
+      .rposition(|f| {
+        let def = self.dict.group(f.group);
+        tag == def.delimiter || def.members.contains_key(&tag)
+      })
+      .map_or(0, |i| i + 1)
+  }
+
+  /// Place the unknown tags held back, now that the field after them, `next`,
+  /// is known: `None` at the end of the message. See
+  /// [`ParseOptions::unknown_tags_close_groups`] for the rules.
+  fn place_pending(&mut self, next: Option<u32>) -> Result<(), ParseError> {
+    if self.pending.is_empty() {
+      return Ok(());
+    }
+    let pending = std::mem::take(&mut self.pending);
+    let keep = next.map_or(0, |tag| self.groups_kept_by(tag));
+    let mut rest = &pending[..];
+
+    // Each group `next` ends keeps the leading tags an earlier instance had.
+    while self.stack.len() > keep {
+      let frame = self.stack.last().expect("an open group");
+      let n = rest
+        .iter()
+        .take_while(|e| frame.unknown_before.contains(&e.tag))
+        .count();
+      for &entry in &rest[..n] {
+        self.put_in_instance(entry);
+      }
+      rest = &rest[n..];
+      self.close_group()?;
+    }
+
+    // The rest belong to the group `next` continues, or to the message.
+    for &entry in rest {
+      if self.stack.is_empty() {
+        // An unknown tag opens no group, so its value is not needed.
+        self.push(entry, b"")?;
+      } else {
+        self.put_in_instance(entry);
+      }
+    }
+    Ok(())
+  }
+
+  /// Add a held-back unknown tag to the innermost open instance.
+  fn put_in_instance(&mut self, mut entry: Entry) {
+    let frame = self.stack.last_mut().expect("an open group");
+    entry.depth = frame.depth + 1;
+    frame.unknown_here.push(entry.tag);
+    self.msg.tape.push(entry);
   }
 
   fn close_group(&mut self) -> Result<(), ParseError> {
