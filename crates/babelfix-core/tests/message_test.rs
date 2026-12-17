@@ -1000,12 +1000,18 @@ fn the_decoder_bounds_frame_length() {
     assert!(e.to_string().contains("byte limit"), "{e}");
   }
   // Bytes that never form a frame header are not buffered without bound.
-  let mut buf = BytesMut::from(&[b'x'; 64][..]);
+  let mut buf = BytesMut::from(&b"8="[..]);
+  buf.extend_from_slice(&[b'x'; 64]);
   let e = decoder()
     .with_max_frame_len(32)
     .decode(&mut buf)
     .unwrap_err();
   assert!(e.to_string().contains("byte limit"), "{e}");
+  // Bytes that cannot start one are not buffered at all.
+  let mut buf = BytesMut::from(&[b'x'; 64][..]);
+  let e = decoder().decode(&mut buf).unwrap_err();
+  assert!(e.to_string().contains("BeginString"), "{e}");
+  assert!(buf.is_empty());
   // Within the limit, a frame decodes as usual.
   let mut buf = BytesMut::from(&frame("35=0|49=S")[..]);
   let mut d = decoder().with_max_frame_len(64);
@@ -1137,4 +1143,119 @@ fn empty_instances_are_pruned() {
   }
   assert!(!m.body().has(NoPartyIDs));
   assert_eq!(piped(&m), piped(&parse("35=D|11=a|55=S")));
+}
+
+// ---------------------------------------------------------------------------
+// Rejectable and garbled frames (FIX Session Layer §4.5.2, §4.5.4)
+// ---------------------------------------------------------------------------
+
+/// A rejectable error carries what a Reject(35=3) refers to, read from the
+/// header — including fields after the one the parser objected to.
+#[test]
+fn a_rejectable_error_carries_the_header_fields_a_reject_needs() {
+  let e = parse_err(
+    "35=D|49=S|56=T|34=7|43=Y|52=20261002-10:00:00|11=a|453=2|448=A|447=D|452=3|55=X",
+  );
+  assert_eq!(
+    e.reject_reason,
+    Some(reject_reason::INCORRECT_NUM_IN_GROUP_COUNT)
+  );
+  assert_eq!(e.tag, Some(453));
+  assert_eq!(e.msg_seq_num, Some(7));
+  assert_eq!(e.msg_type.as_deref(), Some("D"));
+  assert!(e.poss_dup);
+  assert!(
+    e.wire_display().starts_with("8=FIX.4.4|9="),
+    "{}",
+    e.wire_display()
+  );
+
+  // The error comes before MsgSeqNum: it is still found.
+  let e = parse_err("35=D|49=S|52=|34=9|11=a");
+  assert_eq!(
+    e.reject_reason,
+    Some(reject_reason::TAG_SPECIFIED_WITHOUT_A_VALUE)
+  );
+  assert_eq!(e.msg_seq_num, Some(9));
+  assert!(!e.poss_dup);
+}
+
+/// A frame with a rejectable problem *and* a bad CheckSum or BodyLength is
+/// garbled: a transmission error is ignored and recovered by resend, never
+/// rejected.
+#[test]
+fn a_rejectable_frame_that_fails_its_integrity_checks_is_garbled() {
+  let good = frame("35=D|49=S|56=T|34=7|11=a|453=2|448=A|447=D|452=3|55=X");
+
+  let mut bad_sum = good.clone();
+  let n = bad_sum.len();
+  bad_sum[n - 2] = if bad_sum[n - 2] == b'9' { b'0' } else { b'9' };
+  let e = Message::parse(&dict(), bad_sum).unwrap_err();
+  assert!(e.is_garbled(), "{e}");
+  assert!(!e.wire.is_empty());
+
+  let s = String::from_utf8(good).unwrap();
+  let len_start = s.find("\x019=").unwrap() + 3;
+  let len_end = len_start + s[len_start..].find('\x01').unwrap();
+  let declared: usize = s[len_start..len_end].parse().unwrap();
+  let bad_len = format!("{}{}{}", &s[..len_start], declared - 1, &s[len_end..]);
+  assert!(
+    Message::parse(&dict(), bad_len.into_bytes())
+      .unwrap_err()
+      .is_garbled()
+  );
+}
+
+/// A bad frame is consumed, so the decoder carries on with the next.
+#[test]
+fn the_decoder_consumes_a_bad_frame_and_carries_on() {
+  use babelfix_core::Error;
+  use babelfix_core::codec::FixDecoder;
+
+  let mut d = FixDecoder::with_dictionary(dicts(), None, dict());
+  let mut buf = BytesMut::new();
+  buf.extend_from_slice(&frame("35=D|34=2|11=a|453=2|448=A|447=D|452=3"));
+  buf.extend_from_slice(&frame("35=0|34=3"));
+
+  match d.decode(&mut buf) {
+    Err(Error::Parse(e)) => {
+      assert_eq!(
+        e.reject_reason,
+        Some(reject_reason::INCORRECT_NUM_IN_GROUP_COUNT)
+      );
+      assert_eq!(e.msg_seq_num, Some(2));
+    }
+    other => panic!("expected a parse error, got {other:?}"),
+  }
+  let next = d.decode(&mut buf).unwrap().expect("the next frame");
+  assert_eq!(next.msg_type(), "0");
+  assert!(buf.is_empty());
+}
+
+/// Bytes that are not a frame — the tail of one whose BodyLength was wrong,
+/// say — are skipped up to the next frame start.
+#[test]
+fn the_decoder_resynchronises_on_the_next_frame() {
+  use babelfix_core::Error;
+  use babelfix_core::codec::FixDecoder;
+
+  let mut d = FixDecoder::with_dictionary(dicts(), None, dict());
+  let mut buf = BytesMut::from(&b"55=X\x0110=123\x01"[..]);
+  buf.extend_from_slice(&frame("35=0|34=3"));
+
+  match d.decode(&mut buf) {
+    Err(Error::Parse(e)) => {
+      assert!(e.is_garbled(), "{e}");
+      assert_eq!(&e.wire[..], b"55=X\x0110=123\x01");
+    }
+    other => panic!("expected a garbled frame, got {other:?}"),
+  }
+  assert_eq!(d.decode(&mut buf).unwrap().unwrap().msg_type(), "0");
+
+  // A possible frame start split across reads is kept for the next one.
+  let mut buf = BytesMut::from(&b"junk\x018"[..]);
+  assert!(d.decode(&mut buf).is_err());
+  assert_eq!(&buf[..], b"8");
+  buf.extend_from_slice(&frame("35=0|34=4")[1..]);
+  assert_eq!(d.decode(&mut buf).unwrap().unwrap().msg_type(), "0");
 }

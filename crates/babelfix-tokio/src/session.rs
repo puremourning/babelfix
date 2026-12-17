@@ -231,6 +231,13 @@ pub enum SessionEvent {
   /// the event that provoked it.)
   RawMessageReceived(crate::message::Message, jiff::Timestamp),
 
+  /// A frame arrived that could not be parsed, in place of
+  /// [`SessionEvent::RawMessageReceived`], with the bytes in
+  /// [`ParseError::wire`](crate::message::ParseError::wire) and the time they
+  /// were read. For auditing and diagnosis: the session has already ignored
+  /// it, if garbled, or rejected it.
+  InvalidMessageReceived(crate::message::ParseError, jiff::Timestamp),
+
   /// Emitted when any FIX message was sent to the remote, including admin
   /// messages, as it went on the wire. Useful for auditing, logging and
   /// display; nothing in recovery depends on it — outbound messages reach the
@@ -325,6 +332,9 @@ impl SessionEvent {
         begin_seq_no,
         end_seq_no,
       },
+      Event::InvalidMessageReceived(e) => {
+        SessionEvent::InvalidMessageReceived(e.clone(), received_at)
+      }
       Event::Disconnected => SessionEvent::Disconnected,
       // Admin requests are the sequencer's, and the inbound watermark is
       // followed by it; neither is the application's concern here. `Event` is
@@ -479,7 +489,33 @@ impl<W: AsyncWrite + Unpin> SessionRunner<W> {
   }
 
   /// Run an established session until it ends.
+  ///
+  /// An error ends the session at once, but whatever the failing pass had
+  /// already produced — a Logout, say — is still written, if the peer will
+  /// take it promptly. Nothing is read after it: this is best effort.
   pub(crate) async fn run<R>(
+    &mut self,
+    driver: &mut SessionDriver,
+    reader: &mut R,
+    commands: &mut mpsc::Receiver<SessionCommand>,
+  ) -> crate::Result<()>
+  where
+    R: AsyncRead + Unpin,
+  {
+    let result = self.run_until_error(driver, reader, commands).await;
+    if result.is_err() && driver.has_pending_writes() {
+      let bytes = driver.pending_writes();
+      let _ = tokio::time::timeout(LAST_WORDS, async {
+        self.writer.write_all(bytes).await?;
+        self.writer.flush().await
+      })
+      .await;
+      bytes.clear();
+    }
+    result
+  }
+
+  async fn run_until_error<R>(
     &mut self,
     driver: &mut SessionDriver,
     reader: &mut R,
@@ -609,6 +645,10 @@ impl<W: AsyncWrite + Unpin> SessionRunner<W> {
     )
   }
 }
+
+/// How long a session that has failed waits to write out what it had already
+/// produced.
+const LAST_WORDS: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Long enough to mean "no deadline" without risking an `Instant` overflow.
 const FAR_FUTURE: std::time::Duration = std::time::Duration::from_secs(86_400);

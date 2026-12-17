@@ -37,11 +37,10 @@ deviations:
 
 ### 1. SequenceReset-Reset is unsupported — **M**
 
-*S§4.8.6, S§4.8.8 Table 3, TC 11.* `SessionState::gap_fill_new_seq_num`
+*S§4.8.6, S§4.8.8 Table 3, TC 11.* `handle_session_message`
 (`babelfix-core/src/session/state.rs`) requires `GapFillFlag(123)` to be present
-and equal to `Y`. An absent flag and `123=N` both produce
-`ProtocolViolation("Sequence reset message is garbage and not supported")`,
-which terminates the session.
+and equal to `Y`. An absent flag and `123=N` both end the session with a
+Logout saying SequenceReset-Reset is not supported.
 
 `GapFillFlag` is an optional field whose default is Reset, and Reset is
 mandatory to support: accept the message without regard to its `MsgSeqNum`;
@@ -49,63 +48,63 @@ mandatory to support: accept the message without regard to its `MsgSeqNum`;
 a warning; `NewSeqNo < NextNumIn` is rejected with `SessionRejectReason(373)` of
 5 and leaves `NextNumIn` unchanged.
 
-### 2. Garbled messages terminate the connection — **M**
+### 2. Garbled messages — conformant
 
-*S§4.5.2, TC 2d, 2m, 3b, 3c, 3e.* `FixDecoder::decode`
-(`babelfix-core/src/codec.rs`) returns `Err` for an incorrect checksum or an
-unparseable frame (`babelfix-core/src/message/parse.rs`), and the driver
-(`babelfix-core/src/driver.rs`) treats a decoder error as fatal.
+*S§4.5.2, TC 2d, 2m, 3b, 3c, 3e.* A garbled message is ignored without
+incrementing `NextNumIn`; the next valid message reveals the gap and is
+recovered normally. The decoder (`babelfix-core/src/codec.rs`) consumes the
+bad frame, and resynchronises on the next `8=` after a delimiter when the
+bytes do not form a frame at all — the remains of one whose `BodyLength(9)` was
+wrong, for example. A `BeginString(8)` other than the session's is garbled.
 
-A garbled message is presumed to be a transmission error rather than a peer
-defect. The specification requires disregarding it, **not** incrementing
-`NextNumIn`, and continuing to accept messages; the next valid message then
-appears as a sequence gap and is recovered normally. This covers an incorrect
-`CheckSum(10)`, an incorrect `BodyLength(9)`, and `BeginString(8)`,
-`BodyLength(9)` or `MsgType(35)` not appearing as the first three fields.
+The parser only calls a message rejectable once its framing has passed, so a
+message damaged in transit is never rejected (and its sequence number lost).
 
-Note that recovering in place also requires the framing to resynchronise on the
-next message boundary, which the current codec does not attempt.
+The specification recommends detecting a garbled message retransmitted
+indefinitely. Recovery here never asks twice for the same gap (a
+`ResendRequest` is not re-sent while one is outstanding), so there is no loop
+to detect; the corresponding weakness is that a gap whose retransmission is
+itself garbled stays open until the session is restarted.
 
-### 3. `Reject(35=3)` is never generated — **M**
+### 3. `Reject(35=3)` is generated for parse and session-field errors only — **M**
 
-*S§4.5.4 and many test cases.* No `Reject` is constructed anywhere in the
-crate. The parser does classify its errors — a `ParseError` carries the
-`SessionRejectReason(373)` and tag a Reject would need, and
-`Message::validate_strict` checks reasons 13 and 15 on request — but the
-session never sends one. Every mandatory session level rejection is therefore
-missing, including:
+*S§4.5.4 and many test cases.* An in-sequence message is rejected, and counted
+in `NextNumIn`, when:
 
 | Condition | `SessionRejectReason(373)` | Reference |
 |---|---|---|
-| Required tag missing | 1 | TC 14b |
+| Parse errors: empty value, tag out of order, data field misplaced, `NumInGroup` count wrong, group out of order | 4, 6, 14, 15, 16 | TC 14g, 14i, 14j |
+| A field the session reads is missing or malformed (`TestReqID`, `BeginSeqNo`, `EndSeqNo`, `NewSeqNo`, `GapFillFlag`) | 1, 5, 6 | TC 14b |
+| A `ResendRequest` range that cannot be satisfied | 5 | |
+| Gap fill not advancing the sequence number | 5 | TC 10e |
+| `MsgType(35)` not in the dictionary (see `SessionConfig::reject_unknown_msg_types`) | 11 | TC 2q |
+
+A rejectable message beyond `NextNumIn` is treated as a gap, and rejected when
+it is resent. One without a readable `MsgSeqNum` ends the session (item 7).
+
+Still missing:
+
+| Condition | `SessionRejectReason(373)` | Reference |
+|---|---|---|
+| Required tag missing on an application message | 1 | TC 14b |
 | `PossDupFlag=Y` without `OrigSendingTime(122)` | 1 | TC 2g |
-| Value out of range | 5 | TC 14e |
-| Gap fill lowering the sequence number | 5 | TC 10e |
+| Value out of range on an application message | 5 | TC 14e |
 | SequenceReset-Reset lowering the sequence number | 5 | TC 11c |
 | CompID problem | 9 | TC 2k |
 | `SendingTime(52)` accuracy | 10 | TC 2o, 2f |
-| Invalid `MsgType(35)` | 11 | TC 2q |
 | Tag appears more than once | 13 | TC 14h |
-| Tag out of required order | 14 | TC 14g |
-| Repeating group problems | 15, 16 | TC 14i, 14j |
 
-Where the specification calls for a `Reject`, the current implementation either
-ignores the condition or terminates the session: a parse error (reasons 14 and
-16, for example) is fatal, as in item 2, and the duplicate and group order
-rules (13, 15) are not checked at all unless the application calls
-`validate_strict`. Terminating is the more damaging of the two: a `Reject`
-leaves the session usable.
+The duplicate tag rule (13), and field order within a group instance (15), are
+not checked unless the application calls `validate_strict`; nor is a message
+checked against its dictionary definition for required fields.
 
-### 4. `PossDupFlag(43)` is not consulted on an inbound message — **M**
+### 4. `OrigSendingTime(122)` is not checked on a possible duplicate — **M**
 
-*S§4.8.7, TC 2e.* `handle_session_message`
-(`babelfix-core/src/session/state.rs`) terminates the connection with a Logout
-whenever `MsgSeqNum` is below `NextNumIn`, without checking `PossDupFlag`. A
-legitimately retransmitted message that has already been processed should be
-ignored, and the session should continue.
+*S§4.8.7, TC 2e.* A message below `NextNumIn` with `PossDupFlag=Y` is
+ignored, and the session continues; without it, the session ends with a Logout
+(S§4.8.1).
 
-More generally there is no inbound possible-duplicate handling at all: no
-duplicate suppression, and no validation that `OrigSendingTime(122)` is present
+There is no validation that `OrigSendingTime(122)` is present
 and no later than `SendingTime(52)` (TC 2f, 2g).
 
 ### 5. Inbound `Reject` is discarded — **M**
@@ -120,23 +119,16 @@ is meant for auditing, not through an event of its own.
 (`Message::is_admin`, `babelfix-core/src/message/view.rs`) and is delivered
 as `Event::MessageReceived`.
 
-### 6. Simultaneous resend requests terminate the session — **M**
+### 6. Simultaneous resend requests — conformant
 
-*TC 20.* Receiving a `ResendRequest` while one is already being serviced
-produces `ProtocolViolation("ResendRequest while a resend is already in
-progress")` (`babelfix-core/src/session/state.rs`). The specification requires
-performing the requested resend and then re-requesting anything still missing.
+*TC 20.* A `ResendRequest` that arrives while one is being serviced is queued,
+and its `Event::ResendRequest` raised when the current replay completes
+(`babelfix-core/src/session/state.rs`).
 
-Note this is distinct from a `ResendRequest` arriving inside a sequence gap,
-which is handled.
+### 7. A missing `MsgSeqNum` — conformant
 
-### 7. A missing `MsgSeqNum` terminates the session abruptly
-
-*S§4.5.3.* `handle_session_message`
-(`babelfix-core/src/session/state.rs`) returns an error ("tag 34 is
-missing"), dropping the transport layer connection. The specification asks for
-a Logout naming the missing field, since this indicates a defect that will only
-be resolved by changing software.
+*S§4.5.3.* A message without a readable `MsgSeqNum(34)`, whether it parsed or
+not, ends the session with a Logout naming the field.
 
 ### 8. Message-level identity and timestamp validation is absent — **M**
 
@@ -148,11 +140,11 @@ be resolved by changing software.
   `SessionRejectReason(373)` of 9 followed by a Logout.
 * `SendingTime(52)` is not validated. There is no SendingTimeThreshold concept,
   so a message from a peer with a badly skewed clock is accepted.
-* `BeginString(8)` is validated per message, but a mismatch is handled as a
-  garbled message — fatal, as in item 2 — rather than with the Logout the
-  specification asks for. The decoder (`babelfix-core/src/codec.rs`) latches
-  the version of the first message and `Message::parse` rejects a later one
-  whose `BeginString` differs.
+* `BeginString(8)` is validated per message, and a mismatch is ignored as a
+  garbled message (item 2) rather than answered with the Logout S§4.2.2 asks
+  for. The decoder (`babelfix-core/src/codec.rs`) latches the version of the
+  first message and `Message::parse` rejects a later one whose `BeginString`
+  differs.
 
 ### 9. The Logout initiator does not wait for the acknowledgement
 

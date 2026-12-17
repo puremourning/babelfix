@@ -502,6 +502,10 @@ impl SessionDriver {
   /// Frames whatever complete messages they contain and runs each through the
   /// session; a partial frame is retained until the rest arrives. Stops at the
   /// first message that ends the session, leaving any bytes after it unread.
+  ///
+  /// A frame that cannot be parsed does not end the session: it goes to
+  /// [`SessionState::on_invalid_message`], which ignores it if it is garbled
+  /// and otherwise rejects it. An `Err` from here is fatal.
   pub fn on_bytes(
     &mut self,
     now: Instant,
@@ -510,19 +514,27 @@ impl SessionDriver {
   ) -> Result<Progress> {
     self.in_buf.extend_from_slice(src);
 
-    while let Some(msg) = self.decoder.decode(&mut self.in_buf)? {
+    loop {
+      let decoded = self.decoder.decode(&mut self.in_buf);
       let mut out = DriverOutput {
         encoder: &mut self.encoder,
         bytes: &mut self.out_buf,
         clock: self.clock,
         sink,
       };
-      if self.state.on_message(msg, now, &mut out)?.is_close() {
+      let progress = match decoded {
+        Ok(Some(msg)) => self.state.on_message(msg, now, &mut out)?,
+        Ok(None) => return Ok(Progress::Continue),
+        // The decoder has consumed the bad frame; the next may be fine.
+        Err(Error::Parse(e)) => {
+          self.state.on_invalid_message(&e, now, &mut out)?
+        }
+        Err(e) => return Err(e),
+      };
+      if progress.is_close() {
         return Ok(Progress::Close);
       }
     }
-
-    Ok(Progress::Continue)
   }
 
   /// Apply an application command.

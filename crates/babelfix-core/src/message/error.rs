@@ -16,6 +16,7 @@ pub mod reject_reason {
   pub const REPEATING_GROUP_FIELDS_OUT_OF_ORDER: u32 = 15;
   pub const INCORRECT_NUM_IN_GROUP_COUNT: u32 = 16;
   pub const FIELD_DELIMITER_IN_FIELD_VALUE: u32 = 17;
+  pub const OTHER: u32 = 99;
 }
 
 /// Why a value could not be decoded or encoded, before it is attributed to a
@@ -126,20 +127,40 @@ impl std::error::Error for FieldError {}
 
 impl From<FieldError> for crate::Error {
   fn from(e: FieldError) -> Self {
-    crate::Error::invalid_message(e.to_string())
+    crate::Error::Field(e)
   }
 }
 
 /// A message that could not be parsed.
 ///
 /// `reject_reason` is set when the message was framed well enough to be
-/// rejected with a `Reject(35=3)`; when it is `None` the message is garbled
-/// (FIX Session Layer §4.5.3) and should be dropped.
+/// rejected with a `Reject(35=3)` (FIX Session Layer §4.5.4); when it is `None`
+/// the message is garbled (§4.5.2) and should be ignored. A message is only
+/// called rejectable once its framing — `BeginString`, `BodyLength`,
+/// `MsgType` and `CheckSum` — has been checked, so a transmission error never
+/// earns a Reject.
+///
+/// For a rejectable message the header fields a Reject refers to are read
+/// back where the frame allows: [`msg_seq_num`](Self::msg_seq_num) for
+/// `RefSeqNum(45)`, [`msg_type`](Self::msg_type) for `RefMsgType(372)`, and
+/// [`poss_dup`](Self::poss_dup) for the sequence check. They are empty for a
+/// garbled message, and for errors from
+/// [`Message::validate_strict`](crate::message::Message::validate_strict).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ParseError {
   pub reject_reason: Option<u32>,
   pub tag: Option<u32>,
   pub message: std::borrow::Cow<'static, str>,
+  /// `MsgSeqNum(34)`, if present and readable.
+  pub msg_seq_num: Option<u64>,
+  /// `MsgType(35)`, if present.
+  pub msg_type: Option<String>,
+  /// Whether `PossDupFlag(43)` is `Y`.
+  pub poss_dup: bool,
+  /// The bytes that failed to parse, as given, for diagnostics; empty when
+  /// not known.
+  pub wire: bytes::Bytes,
 }
 
 impl ParseError {
@@ -150,6 +171,10 @@ impl ParseError {
       reject_reason: None,
       tag: None,
       message: message.into(),
+      msg_seq_num: None,
+      msg_type: None,
+      poss_dup: false,
+      wire: bytes::Bytes::new(),
     }
   }
 
@@ -161,13 +186,18 @@ impl ParseError {
     Self {
       reject_reason: Some(reason),
       tag: Some(tag),
-      message: message.into(),
+      ..Self::garbled(message)
     }
   }
 
   /// Whether the message is too broken to reject, and should be dropped.
   pub fn is_garbled(&self) -> bool {
     self.reject_reason.is_none()
+  }
+
+  /// [`wire`](Self::wire) with each SOH shown as `|`, for a log line.
+  pub fn wire_display(&self) -> String {
+    String::from_utf8_lossy(&self.wire).replace('\x01', "|")
   }
 }
 
@@ -186,6 +216,6 @@ impl std::error::Error for ParseError {}
 
 impl From<ParseError> for crate::Error {
   fn from(e: ParseError) -> Self {
-    crate::Error::invalid_message(e.to_string())
+    crate::Error::Parse(Box::new(e))
   }
 }

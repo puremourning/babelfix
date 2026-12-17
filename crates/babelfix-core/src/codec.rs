@@ -13,9 +13,14 @@
 //! A FIX message is `BeginString(8)`, `BodyLength(9)`, the body, then
 //! `CheckSum(10)`. `BodyLength` covers everything between the end of tag 9 and
 //! the start of tag 10, so the frame boundary is known once the header has been
-//! read. The frame is then parsed, which verifies `BodyLength` and `CheckSum`;
-//! a message that fails is an [`Error::InvalidMessage`] and, at the session
-//! layer, fatal to the connection.
+//! read. The frame is then parsed, which verifies `BodyLength` and `CheckSum`.
+//!
+//! A frame that fails is consumed and reported as an [`Error::Parse`](crate::Error::Parse): either
+//! garbled, to be ignored, or rejectable, to be answered with a `Reject(35=3)`
+//! (FIX Session Layer §4.5.2, §4.5.4). Either way decoding can go on. Bytes
+//! that do not start a frame at all — the remains of a frame whose
+//! `BodyLength` was wrong, say — are skipped up to the next `8=` that follows
+//! a delimiter, and reported as garbled too.
 //!
 //! A decoded message keeps the frame's bytes — split off the input buffer and
 //! frozen, not copied — and its fields point into them.
@@ -27,8 +32,8 @@ use std::sync::Arc;
 use bytes::BytesMut;
 use tracing::debug;
 
-use crate::message::{Dictionaries, Dictionary, Message};
-use crate::{Error, Result};
+use crate::Result;
+use crate::message::{Dictionaries, Dictionary, Message, ParseError};
 
 /// The field separator FIX uses on the wire: ASCII SOH.
 pub const SOH: u8 = crate::message::SOH;
@@ -110,9 +115,22 @@ impl FixDecoder {
   /// Returns `Ok(None)` when `data` holds only a partial frame — call again
   /// once more bytes have arrived. Consumed bytes are split off `data`;
   /// anything left is the start of the next frame.
+  ///
+  /// An [`Error::Parse`](crate::Error::Parse) means the bytes it describes have been consumed, and
+  /// the caller may call again for the next frame. Any other error is fatal.
   pub fn decode(&mut self, data: &mut BytesMut) -> Result<Option<Message>> {
-    let Some(frame) = frame(data, self.delimiter, self.max_frame_len)? else {
-      return Ok(None);
+    let frame = match frame(data, self.delimiter, self.max_frame_len) {
+      Ok(Some(frame)) => frame,
+      Ok(None) => return Ok(None),
+      Err(why) => {
+        let skipped = resync(data, self.delimiter);
+        let mut e = ParseError::garbled(format!(
+          "{why}; skipped {} bytes",
+          skipped.len()
+        ));
+        e.wire = skipped;
+        return Err(e.into());
+      }
     };
     if data.len() < frame.len {
       return Ok(None);
@@ -121,16 +139,18 @@ impl FixDecoder {
     let dict = match &self.dict {
       Some(dict) => dict.clone(),
       None => {
-        let dict = self
+        let Some(dict) = self
           .dicts
           .for_begin_string(&data[frame.begin_string.clone()])
-          .ok_or_else(|| {
-            Error::invalid_message(format!(
-              "Unknown FIX version {}",
-              String::from_utf8_lossy(&data[frame.begin_string.clone()])
-            ))
-          })?
-          .clone();
+        else {
+          let mut e = ParseError::garbled(format!(
+            "Unknown FIX version {}",
+            String::from_utf8_lossy(&data[frame.begin_string.clone()])
+          ));
+          e.wire = data.split_to(frame.len).freeze();
+          return Err(e.into());
+        };
+        let dict = dict.clone();
         self.dict = Some(dict.clone());
         dict
       }
@@ -148,6 +168,29 @@ impl FixDecoder {
   }
 }
 
+/// Drop bytes from the front of `data` up to the next possible frame start: an
+/// `8=` following a delimiter. Returns what was dropped.
+///
+/// At least one byte goes, so that a frame start that failed is not found
+/// again. With no frame start in sight, everything goes but the `8` of a
+/// trailing delimiter and `8`, which may begin one when more arrives.
+fn resync(data: &mut BytesMut, delimiter: u8) -> bytes::Bytes {
+  let start = data
+    .windows(3)
+    .position(|w| w[0] == delimiter && &w[1..] == b"8=")
+    .map(|i| i + 1)
+    .unwrap_or_else(|| {
+      let keep = match data.as_ref() {
+        [.., d, b'8'] if *d == delimiter => 1,
+        _ => 0,
+      };
+      data.len() - keep
+    })
+    .max(1)
+    .min(data.len());
+  data.split_to(start).freeze()
+}
+
 /// Where the first frame in a buffer is.
 struct Frame {
   begin_string: std::ops::Range<usize>,
@@ -159,9 +202,12 @@ struct Frame {
 /// the prefix has not fully arrived yet. A frame longer than `max` — or a
 /// buffer that has grown past `max` without a prefix — is an error, so a peer
 /// cannot make the caller buffer without bound.
-fn frame(data: &[u8], delimiter: u8, max: usize) -> Result<Option<Frame>> {
-  let too_long =
-    || Error::invalid_message(format!("frame exceeds the {max} byte limit"));
+fn frame(
+  data: &[u8],
+  delimiter: u8,
+  max: usize,
+) -> std::result::Result<Option<Frame>, String> {
+  let too_long = || format!("frame exceeds the {max} byte limit");
   let incomplete = || {
     if data.len() > max {
       Err(too_long())
@@ -169,25 +215,26 @@ fn frame(data: &[u8], delimiter: u8, max: usize) -> Result<Option<Frame>> {
       Ok(None)
     }
   };
+  // Not even the start of a BeginString: no frame can begin here.
+  if !b"8=".starts_with(&data[..data.len().min(2)]) {
+    return Err("Expected BeginString(8) first".into());
+  }
   let Some(begin_end) = data.iter().position(|&c| c == delimiter) else {
     return incomplete();
   };
-  let begin_string = data[..begin_end]
-    .strip_prefix(b"8=")
-    .ok_or_else(|| Error::invalid_message("Expected BeginString(8) first"))?;
-  let begin_string = 2..2 + begin_string.len();
+  let begin_string = 2..begin_end;
 
   let rest = &data[begin_end + 1..];
+  if !b"9=".starts_with(&rest[..rest.len().min(2)]) {
+    return Err("Expected BodyLength(9) second".into());
+  }
   let Some(length_end) = rest.iter().position(|&c| c == delimiter) else {
     return incomplete();
   };
-  let body_length = rest[..length_end]
-    .strip_prefix(b"9=")
-    .ok_or_else(|| Error::invalid_message("Expected BodyLength(9) second"))?;
-  let body_length = std::str::from_utf8(body_length)
+  let body_length = std::str::from_utf8(&rest[2..length_end])
     .ok()
     .and_then(|s| s.parse::<usize>().ok())
-    .ok_or_else(|| Error::invalid_message("Invalid BodyLength(9)"))?;
+    .ok_or("Invalid BodyLength(9)")?;
 
   let header_len = begin_end + 1 + length_end + 1;
   // BodyLength comes off the wire: never trust it to stay in bounds.

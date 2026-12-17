@@ -85,6 +85,10 @@ const LOGON_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Read buffer size. FIX messages are small; this is comfortably several.
 const READ_CHUNK: usize = 8192;
 
+/// How long a session that has failed waits to write out what it had already
+/// produced.
+const LAST_WORDS: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// A logged-on FIX session over `S`, driven by the caller.
 pub struct SessionConnection<S> {
   io: S,
@@ -385,7 +389,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionConnection<S> {
 
   /// Wait for the socket, a write completing, or the next deadline, whichever
   /// comes first, and process it.
+  ///
+  /// An error is fatal to the session. Whatever the failing pass had already
+  /// produced — a Logout, say — is written first, if the peer takes it
+  /// promptly.
   pub async fn step(&mut self, sink: &mut impl EventSink) -> Result<Progress> {
+    let result = self.step_until_error(sink).await;
+    if result.is_err() {
+      self.closed = true;
+      let _ = tokio::time::timeout(LAST_WORDS, self.flush()).await;
+    }
+    result
+  }
+
+  async fn step_until_error(
+    &mut self,
+    sink: &mut impl EventSink,
+  ) -> Result<Progress> {
     if self.closed {
       return Ok(Progress::Close);
     }

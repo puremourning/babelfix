@@ -84,6 +84,12 @@ pub struct SessionConfig {
   /// Some counterparties reject a `SendingTime` carrying more precision than
   /// they expect, so this is per-session rather than global.
   pub time_precision: TimePrecision,
+  /// Answer an inbound message whose `MsgType(35)` the dictionary does not
+  /// define with a Reject (`SessionRejectReason(373)` 11), as the FIX Session
+  /// Layer §4.5.4 requires. On by default; turn it off to deliver such
+  /// messages to the application instead, for message types agreed with a
+  /// counterparty but missing from the dictionary.
+  pub reject_unknown_msg_types: bool,
 }
 
 impl std::fmt::Debug for SessionConfig {
@@ -92,6 +98,7 @@ impl std::fmt::Debug for SessionConfig {
       .field("heartbeat_interval", &self.heartbeat_interval)
       .field("fix_version", &self.dict.version().name)
       .field("time_precision", &self.time_precision)
+      .field("reject_unknown_msg_types", &self.reject_unknown_msg_types)
       .finish()
   }
 }
@@ -102,6 +109,7 @@ impl SessionConfig {
       heartbeat_interval: std::time::Duration::from_secs(30),
       dict,
       time_precision: TimePrecision::default(),
+      reject_unknown_msg_types: true,
     }
   }
 }
@@ -245,6 +253,16 @@ pub enum Event<'a> {
   /// auditing and display; nothing in recovery depends on it. Business logic
   /// wants [`Event::MessageReceived`].
   RawMessageReceived(&'a Message),
+
+  /// A frame arrived that could not be parsed. It takes the place of
+  /// [`Event::RawMessageReceived`] for the frame, and carries its bytes, for
+  /// auditing and diagnosis.
+  ///
+  /// The session has dealt with it: a garbled frame
+  /// ([`is_garbled`](crate::message::ParseError::is_garbled)) is ignored, to
+  /// be recovered by resend; any other is answered with a `Reject(35=3)`,
+  /// which the application is asked to send as usual.
+  InvalidMessageReceived(&'a crate::message::ParseError),
 
   /// A FIX message was handed to the transport, admin messages included, as it
   /// went on the wire: `MsgSeqNum` and `SendingTime` are in the header. Useful

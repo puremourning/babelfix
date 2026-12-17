@@ -552,3 +552,93 @@ fn check_event_stream(
 
   Ok(())
 }
+
+/// A complete SOH frame from `body` (`|`-delimited, from 35 on), with
+/// BodyLength and CheckSum computed, whatever the body says.
+fn raw_frame(body: &str) -> Vec<u8> {
+  let body = format!("{}\x01", body.replace('|', "\x01"));
+  let mut msg = format!("8=FIX.4.4\x019={}\x01{body}", body.len()).into_bytes();
+  let sum: u32 = msg.iter().map(|&b| b as u32).sum();
+  msg.extend_from_slice(format!("10={:03}\x01", sum % 256).as_bytes());
+  msg
+}
+
+/// Issue #7: a message with an incorrect NumInGroup count is answered with a
+/// session Reject naming the group, and the session carries on (FIX Session
+/// Layer §4.5.4). It used to drop the connection.
+#[test_log::test(tokio::test)]
+async fn an_incorrect_num_in_group_is_rejected_not_fatal() -> anyhow::Result<()>
+{
+  let (server_session_id, server, port) =
+    session::serve("SERVER", SessionOptions::default(), "CLIENT", fix44())
+      .await?;
+  let mut peer =
+    RawPeer::connect_and_logon(port, fix44(), "CLIENT", "SERVER").await?;
+  session::wait_for_session(&server, &server_session_id).await?;
+
+  let seq = peer.next_out_seq_num;
+  peer.next_out_seq_num += 1;
+  peer
+    .send_raw(&raw_frame(&format!(
+      "35=D|34={seq}|49=CLIENT|56=SERVER|52={}|11=bad-legs|453=2|448=A|447=D|452=3|55=X",
+      fix::util::time_now_fix()
+    )))
+    .await?;
+
+  let reject = peer.recv_skipping_heartbeats("3").await?;
+  let seq_s = seq.to_string();
+  for (tag, value) in [
+    (Fields::RefSeqNum, seq_s.as_str()),
+    (Fields::RefTagID, "453"),
+    (Fields::RefMsgType, "D"),
+    (Fields::SessionRejectReason, "16"),
+  ] {
+    anyhow::ensure!(
+      session::raw::tag_value(&reject, tag) == Some(value),
+      "expected {tag}={value} in {reject}"
+    );
+  }
+
+  peer
+    .send(RawMessage::new("D").body(Fields::ClOrdID, "after-reject"))
+    .await?;
+  expect_events! {
+    { server(server_session_id) awaiting
+      << fix::session::SessionEvent::MessageReceived { msg: block::body(block::tag(
+            Fields::ClOrdID, value::string(eq("after-reject")))), .. } };
+  };
+  Ok(())
+}
+
+/// A message garbled in transit is ignored without ending the session; the
+/// next one reveals the gap, and the session asks for it again (§4.5.2).
+#[test_log::test(tokio::test)]
+async fn a_garbled_message_is_ignored_and_recovered() -> anyhow::Result<()> {
+  let (server_session_id, server, port) =
+    session::serve("SERVER", SessionOptions::default(), "CLIENT", fix44())
+      .await?;
+  let mut peer =
+    RawPeer::connect_and_logon(port, fix44(), "CLIENT", "SERVER").await?;
+  session::wait_for_session(&server, &server_session_id).await?;
+
+  let seq = peer.next_out_seq_num;
+  peer.next_out_seq_num += 1;
+  let mut garbled = raw_frame(&format!(
+    "35=D|34={seq}|49=CLIENT|56=SERVER|52={}|11=lost",
+    fix::util::time_now_fix()
+  ));
+  let n = garbled.len();
+  garbled[n - 2] = if garbled[n - 2] == b'9' { b'0' } else { b'9' };
+  peer.send_raw(&garbled).await?;
+
+  peer
+    .send(RawMessage::new("D").body(Fields::ClOrdID, "next"))
+    .await?;
+  let rr = peer.recv_skipping_heartbeats("2").await?;
+  anyhow::ensure!(
+    session::raw::tag_value(&rr, Fields::BeginSeqNo)
+      == Some(seq.to_string().as_str()),
+    "unexpected ResendRequest {rr}"
+  );
+  Ok(())
+}

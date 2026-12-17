@@ -178,8 +178,40 @@ impl<'d> Parser<'d> {
     }
   }
 
+  /// Parse `wire`. A failure carries the bytes, and — if it is a rejectable
+  /// one — the header fields a Reject needs, read by [`scan`].
+  ///
+  /// Parsing stops at the first error, which may come before the framing has
+  /// been checked. A rejectable error is only trusted once [`scan`] has checked
+  /// it: if the frame is in fact garbled, a bit flipped in transit, it is
+  /// reported as garbled (FIX Session Layer §4.5.2) so that it is ignored and
+  /// recovered by resend rather than rejected and lost.
   #[allow(clippy::type_complexity)]
   fn run(
+    self,
+    wire: Bytes,
+    delim: u8,
+  ) -> Result<(Message, Option<Vec<usize>>), ParseError> {
+    let dict = self.dict;
+    let framing = self.framing;
+    self.run_inner(wire.clone(), delim).map_err(|mut e| {
+      if !e.is_garbled() {
+        match scan(dict, &wire, delim, framing) {
+          Ok(header) => {
+            e.msg_seq_num = header.msg_seq_num;
+            e.msg_type = header.msg_type;
+            e.poss_dup = header.poss_dup;
+          }
+          Err(garbled) => e = garbled,
+        }
+      }
+      e.wire = wire;
+      e
+    })
+  }
+
+  #[allow(clippy::type_complexity)]
+  fn run_inner(
     mut self,
     wire: Bytes,
     delim: u8,
@@ -662,6 +694,152 @@ impl<'d> Parser<'d> {
       Region::Trailer => {}
     }
   }
+}
+
+/// The header fields a Reject refers to.
+#[derive(Default)]
+struct ScannedHeader {
+  msg_seq_num: Option<u64>,
+  msg_type: Option<String>,
+  poss_dup: bool,
+}
+
+/// Check the framing of a message the parser has found rejectable, and read
+/// what a Reject needs from its header.
+///
+/// Only the tokenising and framing rules apply here: each field is
+/// `tag=value` and delimited, a data field is exactly its Length's bytes, 8, 9
+/// and 35 come first and 10 last, and BodyLength and CheckSum are right. Any
+/// failure is garbled. Everything else — the rule the parser objected to among
+/// it — is ignored, so that the fields after it can still be read.
+fn scan(
+  dict: &Dictionary,
+  buf: &[u8],
+  delim: u8,
+  framing: Framing,
+) -> Result<ScannedHeader, ParseError> {
+  let strict = framing == Framing::Strict;
+  let mut header = ScannedHeader::default();
+  let mut pos = 0;
+  let mut ordinal = 0;
+  let mut pending_data: Option<(u32, usize)> = None;
+  let mut body_length: Option<(u64, usize)> = None;
+  let mut checksum: Option<(usize, u8)> = None;
+
+  while pos < buf.len() {
+    let field_start = pos;
+    let (tag, val_start) = parse_tag(buf, pos, delim)?;
+    let val_end = match pending_data.take() {
+      // A data field out of place is the parser's to reject; here it reads
+      // as an ordinary field.
+      Some((data_tag, n)) if tag == data_tag => val_start
+        .checked_add(n)
+        .filter(|&e| e < buf.len() && buf[e] == delim)
+        .ok_or_else(|| {
+          ParseError::garbled(format!("data field {tag} is not {n} bytes long"))
+        })?,
+      _ => {
+        let len = buf[val_start..]
+          .iter()
+          .position(|&c| c == delim)
+          .ok_or_else(|| {
+            ParseError::garbled(format!(
+              "field {tag} has no terminating delimiter"
+            ))
+          })?;
+        val_start + len
+      }
+    };
+    let value = &buf[val_start..val_end];
+    if let FieldKind::DataLength { data } = dict.kind(tag)
+      && let Ok(n) = parse_uint_value(value)
+    {
+      pending_data = Some((data, n as usize));
+    }
+
+    if strict {
+      let expected = [8, 9, 35].get(ordinal).copied();
+      if let Some(expected) = expected
+        && tag != expected
+      {
+        return Err(ParseError::garbled(format!(
+          "field {} must be {expected}, not {tag}",
+          ordinal + 1
+        )));
+      }
+    }
+    ordinal += 1;
+
+    match tag {
+      8 if strict
+        && ordinal == 1
+        && value != dict.begin_string().as_bytes() =>
+      {
+        return Err(ParseError::garbled(format!(
+          "BeginString(8) is {}, expected {}",
+          String::from_utf8_lossy(value),
+          dict.begin_string()
+        )));
+      }
+      9 if strict && ordinal == 2 => {
+        let declared = parse_uint_value(value)
+          .map_err(|_| ParseError::garbled("BodyLength(9) is not a number"))?;
+        body_length = Some((declared, val_end + 1));
+      }
+      34 if header.msg_seq_num.is_none() => {
+        header.msg_seq_num = parse_uint_value(value).ok();
+      }
+      35 if header.msg_type.is_none() => {
+        header.msg_type = Some(String::from_utf8_lossy(value).into_owned());
+      }
+      43 => header.poss_dup = value == b"Y",
+      10 if strict => {
+        let sum = match value {
+          [a, b, c] if value.iter().all(u8::is_ascii_digit) => {
+            (a - b'0') as u32 * 100 + (b - b'0') as u32 * 10 + (c - b'0') as u32
+          }
+          _ => {
+            return Err(ParseError::garbled(
+              "CheckSum(10) is not three digits",
+            ));
+          }
+        };
+        let sum = u8::try_from(sum)
+          .map_err(|_| ParseError::garbled("CheckSum(10) exceeds 255"))?;
+        checksum = Some((field_start, sum));
+        pos = val_end + 1;
+        break;
+      }
+      _ => {}
+    }
+    pos = val_end + 1;
+  }
+
+  if !strict {
+    return Ok(header);
+  }
+  if pos != buf.len() {
+    return Err(ParseError::garbled("bytes after CheckSum(10)"));
+  }
+  let Some((checksum_at, checksum)) = checksum else {
+    return Err(ParseError::garbled("no CheckSum(10)"));
+  };
+  if let Some((declared, body_start)) = body_length
+    && declared != (checksum_at - body_start) as u64
+  {
+    return Err(ParseError::garbled(format!(
+      "BodyLength(9) is {declared} but the body is {} bytes",
+      checksum_at - body_start
+    )));
+  }
+  let actual =
+    super::encode::soh_checksum(&buf[..checksum_at], ordinal - 1, delim);
+  if actual != checksum {
+    return Err(ParseError::garbled(format!(
+      "CheckSum(10) is {checksum:03} but the message sums to {actual:03}"
+    )));
+  }
+  Ok(header)
 }
 
 /// Parse `tag=` at `pos`; returns the tag and where its value starts.

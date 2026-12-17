@@ -13,6 +13,7 @@ mod support;
 
 use std::time::Duration;
 
+use babelfix_core::session::Progress;
 use support::*;
 
 #[test]
@@ -175,4 +176,76 @@ fn heartbeats_come_from_on_tick_alone() {
     acceptor.app.app_messages.is_empty(),
     "a heartbeat reached the application"
   );
+}
+
+/// Rebuild a `|`-delimited frame with `extra` appended to its body, fixing up
+/// BodyLength and CheckSum, as a peer with a bug would have sent it.
+fn with_fields(wire: &[u8], extra: &str) -> Vec<u8> {
+  let s = std::str::from_utf8(wire).unwrap();
+  let fields: Vec<&str> = s
+    .trim_end_matches('|')
+    .split('|')
+    .filter(|f| !["8=", "9=", "10="].iter().any(|p| f.starts_with(p)))
+    .collect();
+  let body = format!("{}|{extra}|", fields.join("|"));
+  let mut msg = format!("8=FIX.4.4|9={}|{body}", body.len());
+  // The checksum is of the SOH form.
+  let sum: u32 = msg
+    .bytes()
+    .map(|b| if b == b'|' { 1 } else { b as u32 })
+    .sum();
+  msg += &format!("10={:03}|", sum % 256);
+  msg.into_bytes()
+}
+
+/// Issue #7: a message with an incorrect NumInGroup count is answered with a
+/// Reject, and the session carries on — rather than the connection being
+/// dropped.
+#[test]
+fn an_incorrect_num_in_group_is_rejected_across_the_pair() {
+  let (mut initiator, mut acceptor, now) = synchronised();
+
+  let seq_num = initiator.send(order("order-1"), now);
+  let wire = initiator.take_wire();
+  let bad = with_fields(&wire, "453=2|448=A|447=D|452=3");
+  assert_eq!(acceptor.on_bytes(now, &bad), Progress::Continue);
+  assert!(acceptor.app.app_messages.is_empty());
+
+  let reject = String::from_utf8(acceptor.take_wire()).unwrap();
+  assert!(reject.contains("|35=3|"), "no Reject: {reject}");
+  assert!(
+    reject.contains(&format!("|45={seq_num}|371=453|372=D|373=16|")),
+    "{reject}"
+  );
+
+  // The initiator hears about it; the next order goes through.
+  let _ = initiator.on_bytes(now, reject.as_bytes());
+  assert!(initiator.app.received_seq_nums.len() == 1);
+  initiator.send(order("order-2"), now);
+  let _ = pump(&mut initiator, &mut acceptor, now);
+  assert_eq!(acceptor.app.app_messages, vec!["order-2"]);
+}
+
+/// A message damaged in transit is ignored, not rejected and not fatal; the
+/// next message reveals the gap and recovery fetches it again.
+#[test]
+fn a_garbled_message_is_recovered_across_the_pair() {
+  let (mut initiator, mut acceptor, now) = synchronised();
+
+  let expected = acceptor.driver.state().next_in_seq_num();
+  initiator.send(order("order-1"), now);
+  let mut wire = initiator.take_wire();
+  let n = wire.len();
+  wire[n - 2] = if wire[n - 2] == b'9' { b'0' } else { b'9' };
+  assert_eq!(acceptor.on_bytes(now, &wire), Progress::Continue);
+  assert!(
+    !acceptor.driver.has_pending_writes(),
+    "answered a garbled message"
+  );
+  assert_eq!(acceptor.driver.state().next_in_seq_num(), expected);
+
+  initiator.send(order("order-2"), now);
+  let _ = pump(&mut initiator, &mut acceptor, now);
+  let _ = pump(&mut acceptor, &mut initiator, now);
+  assert_eq!(initiator.app.resend_requested.map(|r| r.0), Some(expected));
 }
