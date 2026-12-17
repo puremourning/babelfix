@@ -35,6 +35,7 @@ mod dict;
 mod edit;
 mod encode;
 mod error;
+pub(crate) use error::WireText;
 mod hash;
 mod normalize;
 mod parse;

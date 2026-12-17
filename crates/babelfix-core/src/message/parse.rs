@@ -299,27 +299,34 @@ impl<'d> Parser<'d> {
   ) -> Result<(Message, Option<Vec<usize>>), ParseError> {
     let dict = self.dict;
     let framing = self.framing;
-    self.run_inner(wire.clone(), delim).map_err(|mut e| {
-      if !e.is_garbled() {
-        match scan(dict, &wire, delim, framing) {
-          Ok(header) => {
-            e.msg_seq_num = header.msg_seq_num;
-            e.msg_type = header.msg_type;
-            e.poss_dup = header.poss_dup;
+    let mut at = 0;
+    self
+      .run_inner(wire.clone(), delim, &mut at)
+      .map_err(|mut e| {
+        e.offset = Some(at as u32);
+        if !e.is_garbled() {
+          match scan(dict, &wire, delim, framing) {
+            Ok(header) => {
+              e.msg_seq_num = header.msg_seq_num;
+              e.msg_type = header.msg_type.map(String::into_boxed_str);
+              e.poss_dup = header.poss_dup;
+            }
+            Err(garbled) => e = garbled,
           }
-          Err(garbled) => e = garbled,
         }
-      }
-      e.wire = wire;
-      e
-    })
+        e.wire = wire;
+        e
+      })
   }
 
   #[allow(clippy::type_complexity)]
+  /// `at` follows the start of the field being parsed, and is the end of the
+  /// message once all are: where an error was found.
   fn run_inner(
     mut self,
     wire: Bytes,
     delim: u8,
+    at: &mut usize,
   ) -> Result<(Message, Option<Vec<usize>>), ParseError> {
     let buf: &[u8] = &wire;
     let mut pos = 0;
@@ -328,6 +335,7 @@ impl<'d> Parser<'d> {
 
     while pos < buf.len() {
       let field_start = pos;
+      *at = field_start;
       let (tag, val_start) = parse_tag(buf, pos, delim)?;
 
       let (kind, val_end) = match pending_data.take() {
@@ -336,7 +344,10 @@ impl<'d> Parser<'d> {
             return Err(ParseError::reject(
               INCORRECT_DATA_FORMAT_FOR_VALUE,
               data_tag,
-              format!("data field {data_tag} must follow its length field"),
+              format!(
+                "{} must follow its length field",
+                self.dict.named(data_tag)
+              ),
             ));
           }
           // `n` comes off the wire: never trust it to stay in bounds.
@@ -371,7 +382,7 @@ impl<'d> Parser<'d> {
         return Err(ParseError::reject(
           TAG_SPECIFIED_WITHOUT_A_VALUE,
           tag,
-          format!("tag {tag} has no value"),
+          format!("{} has no value", self.dict.named(tag)),
         ));
       }
       let value = &buf[val_start..val_end];
@@ -382,7 +393,7 @@ impl<'d> Parser<'d> {
           ParseError::reject(
             INCORRECT_DATA_FORMAT_FOR_VALUE,
             tag,
-            format!("length field {tag} is not a number"),
+            format!("{} is not a number", self.dict.named(tag)),
           )
         })?;
         pending_data = Some((data, n as usize));
@@ -415,6 +426,7 @@ impl<'d> Parser<'d> {
       }
     }
 
+    *at = buf.len();
     if pending_data.is_some() {
       return Err(ParseError::garbled("message ends after a length field"));
     }
@@ -423,7 +435,7 @@ impl<'d> Parser<'d> {
     }
     self.place_pending(None)?;
     while !self.stack.is_empty() {
-      self.close_group()?;
+      self.close_group(None)?;
     }
     self.finish_regions();
 
@@ -509,7 +521,10 @@ impl<'d> Parser<'d> {
         return Err(ParseError::reject(
           TAG_SPECIFIED_OUT_OF_REQUIRED_ORDER,
           tag,
-          format!("tag {tag} must be among the first three fields"),
+          format!(
+            "{} must be among the first three fields",
+            self.dict.named(tag)
+          ),
         ));
       }
     }
@@ -578,6 +593,14 @@ impl<'d> Parser<'d> {
         // Instances are found by repetition: a member the current instance
         // already has begins the next.
         if frame.instance.is_none() || frame.seen.contains(&tag) {
+          if tag != def.delimiter {
+            tracing::debug!(
+              "{} begins an instance of {}, which should begin with {}",
+              dict.named(tag),
+              dict.named(def.num_in_group),
+              dict.named(def.delimiter)
+            );
+          }
           self.start_instance(tag)?;
         }
         self.stack.last_mut().expect("open").seen.push(tag);
@@ -593,14 +616,16 @@ impl<'d> Parser<'d> {
             REPEATING_GROUP_FIELDS_OUT_OF_ORDER,
             tag,
             format!(
-              "group {} must start with {}, not {tag}",
-              def.num_in_group, def.delimiter
+              "{} begins an instance of {}, which must begin with {}",
+              dict.named(tag),
+              dict.named(def.num_in_group),
+              dict.named(def.delimiter)
             ),
           ));
         }
         break;
       }
-      self.close_group()?;
+      self.close_group(Some(tag))?;
     }
 
     let depth = match self.stack.last() {
@@ -622,7 +647,8 @@ impl<'d> Parser<'d> {
               TAG_SPECIFIED_OUT_OF_REQUIRED_ORDER,
               tag,
               format!(
-                "header group {tag} must come before the body, even in a fragment"
+                "header group {} must come before the body, even in a fragment",
+                self.dict.named(tag)
               ),
             ));
           }
@@ -655,7 +681,7 @@ impl<'d> Parser<'d> {
           ParseError::reject(
             INCORRECT_NUM_IN_GROUP_COUNT,
             tag,
-            format!("NumInGroup {tag} is not a number"),
+            format!("{} is not a number", self.dict.named(tag)),
           )
         })?;
         let idx = self.msg.tape.len();
@@ -718,12 +744,15 @@ impl<'d> Parser<'d> {
     let tape_len = self.msg.tape.len();
     let frame = self.stack.last_mut().expect("an open group");
     if frame.count == frame.declared {
+      let group = self.msg.tape[frame.entry].tag;
       return Err(ParseError::reject(
         INCORRECT_NUM_IN_GROUP_COUNT,
-        self.msg.tape[frame.entry].tag,
+        group,
         format!(
-          "group {} declares {} instances but has more ({tag} repeats)",
-          self.msg.tape[frame.entry].tag, frame.declared
+          "{} declares {} but {} begins another",
+          self.dict.named(group),
+          instances(frame.declared),
+          self.dict.named(tag)
         ),
       ));
     }
@@ -793,10 +822,12 @@ impl<'d> Parser<'d> {
         .take_while(|e| frame.unknown_before.contains(&e.tag))
         .count();
       for &entry in &rest[..n] {
-        self.put_in_instance(entry);
+        self.put_in_instance(entry, "an earlier instance has it");
       }
       rest = &rest[n..];
-      self.close_group()?;
+      // What ended the group is the first unknown tag it did not keep, if
+      // there is one: unknown tags close groups by default.
+      self.close_group(rest.first().map(|e| e.tag).or(next))?;
     }
 
     // The rest belong to the group `next` continues, or to the message.
@@ -805,21 +836,31 @@ impl<'d> Parser<'d> {
         // An unknown tag opens no group, so its value is not needed.
         self.push(entry, b"")?;
       } else {
-        self.put_in_instance(entry);
+        self.put_in_instance(entry, "the instance continues after it");
       }
     }
     Ok(())
   }
 
-  /// Add a held-back unknown tag to the innermost open instance.
-  fn put_in_instance(&mut self, mut entry: Entry) {
+  /// Add a held-back unknown tag to the innermost open instance, `because`
+  /// of the rule that put it there.
+  fn put_in_instance(&mut self, mut entry: Entry, because: &str) {
+    tracing::debug!(
+      "{} stays in an instance of {}: {because}",
+      self.dict.named(entry.tag),
+      self
+        .dict
+        .named(self.msg.tape[self.stack.last().expect("open").entry].tag)
+    );
     let frame = self.stack.last_mut().expect("an open group");
     entry.depth = frame.depth + 1;
     frame.unknown_here.push(entry.tag);
     self.msg.tape.push(entry);
   }
 
-  fn close_group(&mut self) -> Result<(), ParseError> {
+  /// Close the innermost group, ended by the field `by`, or by the end of
+  /// the message.
+  fn close_group(&mut self, by: Option<u32>) -> Result<(), ParseError> {
     self.close_instance();
     let frame = self.stack.pop().expect("an open group");
     let len = self.msg.tape.len();
@@ -827,12 +868,30 @@ impl<'d> Parser<'d> {
     entry.len = (len - frame.entry) as u32;
     entry.off = frame.count as u32;
     if frame.count != frame.declared {
+      let group = entry.tag;
+      let dict = self.dict;
+      // Whatever ended it early is the likeliest culprit: a proprietary tag, a
+      // field out of place, or an instance that is really missing.
+      let ended = match by {
+        Some(tag) if dict.is_trailer(tag) => "the message ended".to_owned(),
+        Some(tag) if !dict.is_known(tag) => format!(
+          "it ended at {}, which the dictionary does not define",
+          dict.named(tag)
+        ),
+        Some(tag) => format!(
+          "it ended at {}, which is not a field of the group",
+          dict.named(tag)
+        ),
+        None => "the message ended".to_owned(),
+      };
       return Err(ParseError::reject(
         INCORRECT_NUM_IN_GROUP_COUNT,
-        entry.tag,
+        group,
         format!(
-          "group {} declares {} instances but has {}",
-          entry.tag, frame.declared, frame.count
+          "{} declares {} but has {}: {ended}",
+          dict.named(group),
+          instances(frame.declared),
+          frame.count
         ),
       ));
     }
@@ -858,7 +917,10 @@ impl<'d> Parser<'d> {
         return Err(ParseError::reject(
           TAG_SPECIFIED_OUT_OF_REQUIRED_ORDER,
           tag,
-          format!("header tag {tag} after the body has begun"),
+          format!(
+            "header field {} after the body has begun",
+            self.dict.named(tag)
+          ),
         ));
       }
       Region::Body if trailer => {
@@ -871,7 +933,7 @@ impl<'d> Parser<'d> {
         return Err(ParseError::reject(
           TAG_SPECIFIED_OUT_OF_REQUIRED_ORDER,
           tag,
-          format!("tag {tag} after the trailer has begun"),
+          format!("{} after the trailer has begun", self.dict.named(tag)),
         ));
       }
     }
@@ -889,6 +951,15 @@ impl<'d> Parser<'d> {
       Region::Body => self.msg.trailer_start = len,
       Region::Trailer => {}
     }
+  }
+}
+
+/// `1 instance`, `2 instances`.
+fn instances(n: u64) -> String {
+  if n == 1 {
+    "1 instance".to_owned()
+  } else {
+    format!("{n} instances")
   }
 }
 

@@ -13,7 +13,9 @@ use super::{
   Command, Event, Progress, SessionConfig, SessionIdentifier, SessionOutput,
   Unstamped,
 };
-use crate::message::{FieldError, Message, ParseError, reject_reason};
+use crate::message::{
+  FieldError, Message, ParseError, WireText, reject_reason,
+};
 use crate::time::MAX_LEN;
 use crate::{Error, Result};
 
@@ -699,7 +701,7 @@ impl SessionState {
       return Ok(Progress::Continue);
     }
     if error.is_garbled() {
-      warn!("Ignoring {error}: {}", error.wire_display());
+      warn!("Ignoring {error}: {}", WireText(&error.wire));
       return Ok(Progress::Continue);
     }
     let Some(msg_seq_num) = error.msg_seq_num else {
@@ -723,10 +725,10 @@ impl SessionState {
       ref_tag: error.tag,
       text: error.message.clone(),
     };
-    debug!("Rejected message: {}", error.wire_display());
     self.reject(
       msg_seq_num,
       error.msg_type.as_deref(),
+      &WireText(&error.wire),
       rejection,
       true,
       out,
@@ -925,7 +927,8 @@ impl SessionState {
       }
       Err(Fault::Reject(rejection)) => {
         self.advance_in(msg_seq_num + 1);
-        self.reject(msg_seq_num, Some(msg.msg_type()), rejection, true, out)?;
+        let msg_type = Some(msg.msg_type());
+        self.reject(msg_seq_num, msg_type, &msg, rejection, true, out)?;
         Progress::Continue
       }
       Err(Fault::Fatal(e)) => return Err(e),
@@ -952,7 +955,14 @@ impl SessionState {
       Ok(progress) => Ok(progress),
       Err(Fault::Reject(rejection)) => {
         let msg_type = Some(msg.msg_type());
-        self.reject(msg_seq_num, msg_type, rejection, in_sequence, out)?;
+        self.reject(
+          msg_seq_num,
+          msg_type,
+          &msg,
+          rejection,
+          in_sequence,
+          out,
+        )?;
         Ok(Progress::Continue)
       }
       Err(Fault::Fatal(e)) => Err(e),
@@ -1093,16 +1103,20 @@ impl SessionState {
   /// Ask for a Reject(35=3) of the message numbered `ref_seq_num`. If it was
   /// in sequence, it has been counted, which the application hears about as it
   /// does for any admin message.
+  ///
+  /// `rejected` shows the message in the log, formatted only if the line is
+  /// written.
   fn reject(
     &mut self,
     ref_seq_num: u64,
     ref_msg_type: Option<&str>,
+    rejected: &dyn std::fmt::Display,
     rejection: Rejection,
     in_sequence: bool,
     out: &mut impl SessionOutput,
   ) -> Result<()> {
     warn!(
-      "Rejecting message {ref_seq_num} ({}): {} (reason {}, tag {:?})",
+      "Rejecting message {ref_seq_num} ({}): {} (reason {}, tag {:?}): {rejected}",
       ref_msg_type.unwrap_or("?"),
       rejection.text,
       rejection.reason,
