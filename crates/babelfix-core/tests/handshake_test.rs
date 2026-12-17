@@ -361,3 +361,23 @@ fn the_logon_deadline_is_enforced() {
     "a peer that never completed the exchange was not given up on"
   );
 }
+
+/// The Logon's DefaultApplVerID(1137) is the session dictionary's: FIXT
+/// requires it, and a FIX 5.0 SP2 counterparty expects 9, not FIX.Latest's
+/// 10. A FIX 4 session profile does not send one (FIX Session Layer §5).
+#[test]
+fn the_logon_names_the_dictionarys_application_version() {
+  let default_appl_ver_id = |version: &str| {
+    let mut config = SessionConfig::new(DICTS.get(version).unwrap().clone());
+    config.heartbeat_interval = Duration::from_secs(30);
+    fix::session::logon_message(&config)
+      .unwrap()
+      .body()
+      .raw(1137)
+      .map(|v| String::from_utf8_lossy(v).into_owned())
+  };
+  assert_eq!(default_appl_ver_id("FIX.5.0SP2").as_deref(), Some("9"));
+  assert_eq!(default_appl_ver_id("FIX.Latest").as_deref(), Some("10"));
+  assert_eq!(default_appl_ver_id("FIX.4.4"), None);
+  assert_eq!(default_appl_ver_id("FIX.4.2"), None);
+}

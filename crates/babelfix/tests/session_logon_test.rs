@@ -334,3 +334,57 @@ async fn logon_with_sequence_number_too_low_is_logged_out() -> anyhow::Result<()
 
   Ok(())
 }
+
+/// A FIX 5.0 SP2 counterparty: the session uses the `FIX.5.0SP2` dictionary,
+/// FIX.Latest's tables under SP2's name, so the Logon reply says
+/// DefaultApplVerID(1137)=9, and inbound messages carry that dictionary.
+#[test_log::test(tokio::test)]
+async fn a_fix50sp2_session_says_so_in_its_logon() -> anyhow::Result<()> {
+  let sp2 = DICTS.get("FIX.5.0SP2").unwrap().clone();
+  let (server_session_id, server, port) =
+    session::serve("SERVER", SessionOptions::default(), "CLIENT", sp2.clone())
+      .await?;
+
+  let mut peer = RawPeer::connect(port, sp2, "CLIENT", "SERVER").await?;
+  peer
+    .send(
+      RawMessage::new("A")
+        .body(Fields::EncryptMethod, "0")
+        .body(Fields::HeartBtInt, "30")
+        .body(Fields::DefaultApplVerID, "9"),
+    )
+    .await?;
+  let ack = peer.recv().await?;
+  anyhow::ensure!(ack.msg_type() == "A", "expected a Logon, got {ack}");
+  anyhow::ensure!(
+    session::raw::tag_value(&ack, Fields::DefaultApplVerID) == Some("9"),
+    "expected DefaultApplVerID=9 in {ack}"
+  );
+
+  session::wait_for_session(&server, &server_session_id).await?;
+  peer
+    .send(RawMessage::new("D").body(Fields::ClOrdID, "sp2-order"))
+    .await?;
+  expect_events! {
+    { server(server_session_id) awaiting
+      << fix::session::SessionEvent::MessageReceived { msg: block::body(block::tag(
+            Fields::ClOrdID, value::string(eq("sp2-order")))), .. } };
+  };
+  let events = {
+    let mut guard = server.lock().await;
+    guard.session(&server_session_id).unwrap().events.clone()
+  };
+  let order = events
+    .iter()
+    .find_map(|e| match e {
+      fix::session::SessionEvent::MessageReceived { msg, .. } => Some(msg),
+      _ => None,
+    })
+    .unwrap();
+  anyhow::ensure!(
+    order.dict().name() == "FIX.5.0SP2",
+    "inbound order parsed with {}",
+    order.dict().name()
+  );
+  Ok(())
+}

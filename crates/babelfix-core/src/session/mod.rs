@@ -51,7 +51,7 @@ pub use handshake::{
 pub use replay::Replay;
 pub use state::SessionState;
 
-use crate::message::{Dictionary, Message};
+use crate::message::{Dictionary, Message, ParseOptions};
 use crate::time::{TimePrecision, write_fix_time};
 
 /// Identifies a session by the triple FIX uses to route messages.
@@ -84,6 +84,85 @@ pub struct SessionConfig {
   /// Some counterparties reject a `SendingTime` carrying more precision than
   /// they expect, so this is per-session rather than global.
   pub time_precision: TimePrecision,
+  /// How strictly to hold the peer to the specification. Defaults to
+  /// [`Policy::TOLERANT`].
+  pub policy: Policy,
+}
+
+/// Where a session holds the peer to rules the FIX specifications state but
+/// counterparties commonly break, and where it lets them pass.
+///
+/// Each flag is one such rule. Strict means the specification's response —
+/// usually a `Reject(35=3)`; tolerant means accepting the message as the
+/// application would want it. Start from a preset and change single flags:
+///
+/// ```
+/// # use babelfix_core::session::Policy;
+/// let mut policy = Policy::STRICT_CONFORMANCE;
+/// policy.reject_unknown_msg_types = false;
+/// ```
+///
+/// Rules a session never bends — sequence numbers, garbled messages, the
+/// framing a message needs to be parsed at all — are not here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Policy {
+  /// Reject an inbound message whose `MsgType(35)` the dictionary does not
+  /// define (`SessionRejectReason(373)` 11, FIX Session Layer §4.5.4).
+  /// Tolerant: deliver it to the application, for message types agreed with
+  /// a counterparty but missing from the dictionary.
+  pub reject_unknown_msg_types: bool,
+  /// Hold each inbound message to
+  /// [`Message::validate_strict`](crate::message::Message::validate_strict),
+  /// rejecting a tag that appears more than once (reason 13) or group fields
+  /// out of order (reason 15), TagValue §4.3.2 and §4.3.6.3. Tolerant: accept
+  /// them, as parsing does, and read the first occurrence. Costs a pass over
+  /// each message.
+  pub validate_strict: bool,
+  /// Each repeating group instance must begin with the group's first field
+  /// (TagValue §4.3.6.2), or the message is rejected with reason 15.
+  /// Tolerant: find instances by their fields repeating instead, which
+  /// recovers instances whose fields are merely shuffled; see
+  /// [`ParseOptions::require_group_delimiter_first`] for its limits.
+  pub require_group_delimiter_first: bool,
+  /// A tag the dictionary does not define ends any open repeating group, so
+  /// a custom tag inside an instance ends the group early, and the message is
+  /// rejected for its NumInGroup count (reason 16). Tolerant: keep an
+  /// unknown tag in the group when what follows shows it belongs there; see
+  /// [`ParseOptions::unknown_tags_close_groups`] for the rules.
+  pub unknown_tags_close_groups: bool,
+}
+
+impl Policy {
+  /// Every rule as the specification states it.
+  pub const STRICT_CONFORMANCE: Policy = Policy {
+    reject_unknown_msg_types: true,
+    validate_strict: true,
+    require_group_delimiter_first: true,
+    unknown_tags_close_groups: true,
+  };
+
+  /// What counterparties get away with in practice is accepted. The default.
+  pub const TOLERANT: Policy = Policy {
+    reject_unknown_msg_types: false,
+    validate_strict: false,
+    require_group_delimiter_first: false,
+    unknown_tags_close_groups: false,
+  };
+
+  /// What the decoder needs to parse under this policy.
+  pub fn parse_options(&self) -> ParseOptions {
+    ParseOptions {
+      require_group_delimiter_first: self.require_group_delimiter_first,
+      unknown_tags_close_groups: self.unknown_tags_close_groups,
+    }
+  }
+}
+
+impl Default for Policy {
+  fn default() -> Self {
+    Policy::TOLERANT
+  }
 }
 
 impl std::fmt::Debug for SessionConfig {
@@ -92,6 +171,7 @@ impl std::fmt::Debug for SessionConfig {
       .field("heartbeat_interval", &self.heartbeat_interval)
       .field("fix_version", &self.dict.version().name)
       .field("time_precision", &self.time_precision)
+      .field("policy", &self.policy)
       .finish()
   }
 }
@@ -102,6 +182,7 @@ impl SessionConfig {
       heartbeat_interval: std::time::Duration::from_secs(30),
       dict,
       time_precision: TimePrecision::default(),
+      policy: Policy::default(),
     }
   }
 }
@@ -245,6 +326,16 @@ pub enum Event<'a> {
   /// auditing and display; nothing in recovery depends on it. Business logic
   /// wants [`Event::MessageReceived`].
   RawMessageReceived(&'a Message),
+
+  /// A frame arrived that could not be parsed. It takes the place of
+  /// [`Event::RawMessageReceived`] for the frame, and carries its bytes, for
+  /// auditing and diagnosis.
+  ///
+  /// The session has dealt with it: a garbled frame
+  /// ([`is_garbled`](crate::message::ParseError::is_garbled)) is ignored, to
+  /// be recovered by resend; any other is answered with a `Reject(35=3)`,
+  /// which the application is asked to send as usual.
+  InvalidMessageReceived(&'a crate::message::ParseError),
 
   /// A FIX message was handed to the transport, admin messages included, as it
   /// went on the wire: `MsgSeqNum` and `SendingTime` are in the header. Useful

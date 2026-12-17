@@ -52,8 +52,9 @@ use jiff::Timestamp;
 use crate::codec::{FixDecoder, FixEncoder};
 use crate::message::{Dictionaries, Message};
 use crate::session::{
-  AcceptorHandshake, Command, Event, EventSink, InitiatorHandshake, Progress,
-  SessionConfig, SessionIdentifier, SessionOutput, SessionState, Unstamped,
+  AcceptorHandshake, Command, Event, EventSink, InitiatorHandshake, Policy,
+  Progress, SessionConfig, SessionIdentifier, SessionOutput, SessionState,
+  Unstamped,
 };
 use crate::{Error, Result};
 
@@ -136,7 +137,20 @@ impl Plumbing {
 
   /// Carry everything into the session, including bytes that arrived alongside
   /// the Logon. Delivering those is [`EstablishedDriver::start`]'s job.
-  fn into_session(self, state: SessionState) -> Box<SessionDriver> {
+  fn into_session(mut self, state: SessionState) -> Box<SessionDriver> {
+    // An acceptor decoded the Logon with the dictionary for its BeginString;
+    // the session may use an alias of it, which its messages should carry.
+    let dict = &state.config().dict;
+    if self
+      .decoder
+      .dictionary()
+      .is_none_or(|d| d.begin_string() == dict.begin_string())
+    {
+      self.decoder.set_dictionary(dict.clone());
+    }
+    self
+      .decoder
+      .set_parse_options(state.config().policy.parse_options());
     Box::new(SessionDriver {
       state,
       decoder: self.decoder,
@@ -176,7 +190,8 @@ impl InitiatorDriver {
       config.delimiter,
       session.dict.clone(),
     )
-    .with_max_frame_len(config.max_frame_len);
+    .with_max_frame_len(config.max_frame_len)
+    .with_parse_options(session.policy.parse_options());
     let mut plumbing = Plumbing::new(config, decoder);
 
     let logon_timeout = plumbing.config.logon_timeout;
@@ -334,9 +349,15 @@ pub struct AcceptorDriver {
 
 impl AcceptorDriver {
   /// Answer a connection. Nothing is sent until the peer identifies itself.
+  ///
+  /// Until it does there is no session, and so no
+  /// [`Policy`]: the Logon is parsed tolerantly, since
+  /// a Logon that cannot be parsed can only be met by closing the connection.
+  /// The session's own policy applies from the next message.
   pub fn new(config: DriverConfig, now: Instant) -> Self {
     let decoder = FixDecoder::new(config.dicts.clone(), config.delimiter)
-      .with_max_frame_len(config.max_frame_len);
+      .with_max_frame_len(config.max_frame_len)
+      .with_parse_options(Policy::TOLERANT.parse_options());
     let handshake = AcceptorHandshake::new(config.logon_timeout, now);
     Self {
       handshake,
@@ -432,9 +453,11 @@ impl SessionDriver {
     clock: Clock,
   ) -> Self {
     let dict = state.config().dict.clone();
+    let options = state.config().policy.parse_options();
     Self {
       state,
-      decoder: FixDecoder::with_dictionary(dicts, delimiter, dict),
+      decoder: FixDecoder::with_dictionary(dicts, delimiter, dict)
+        .with_parse_options(options),
       encoder: FixEncoder::new(delimiter),
       in_buf: BytesMut::with_capacity(8192),
       out_buf: BytesMut::with_capacity(8192),
@@ -502,6 +525,10 @@ impl SessionDriver {
   /// Frames whatever complete messages they contain and runs each through the
   /// session; a partial frame is retained until the rest arrives. Stops at the
   /// first message that ends the session, leaving any bytes after it unread.
+  ///
+  /// A frame that cannot be parsed does not end the session: it goes to
+  /// [`SessionState::on_invalid_message`], which ignores it if it is garbled
+  /// and otherwise rejects it. An `Err` from here is fatal.
   pub fn on_bytes(
     &mut self,
     now: Instant,
@@ -510,19 +537,27 @@ impl SessionDriver {
   ) -> Result<Progress> {
     self.in_buf.extend_from_slice(src);
 
-    while let Some(msg) = self.decoder.decode(&mut self.in_buf)? {
+    loop {
+      let decoded = self.decoder.decode(&mut self.in_buf);
       let mut out = DriverOutput {
         encoder: &mut self.encoder,
         bytes: &mut self.out_buf,
         clock: self.clock,
         sink,
       };
-      if self.state.on_message(msg, now, &mut out)?.is_close() {
+      let progress = match decoded {
+        Ok(Some(msg)) => self.state.on_message(msg, now, &mut out)?,
+        Ok(None) => return Ok(Progress::Continue),
+        // The decoder has consumed the bad frame; the next may be fine.
+        Err(Error::Parse(e)) => {
+          self.state.on_invalid_message(&e, now, &mut out)?
+        }
+        Err(e) => return Err(e),
+      };
+      if progress.is_close() {
         return Ok(Progress::Close);
       }
     }
-
-    Ok(Progress::Continue)
   }
 
   /// Apply an application command.

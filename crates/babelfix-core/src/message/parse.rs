@@ -10,7 +10,8 @@
 //! | NumInGroup matches the instances present | reason 16 |
 //! | a data field immediately follows its Length (TV §4.2.5) | enforced; its value is exactly Length bytes, SOH and all |
 //! | field order *within* a group instance (TV §4.3.6.3) | not checked: fields join an instance by membership, and an instance starts at its delimiter |
-//! | unknown tags | kept |
+//! | an instance starts with its delimiter (TV §4.3.6.2) | reason 15, unless [`ParseOptions::require_group_delimiter_first`] is off |
+//! | unknown tags | kept; inside a group, see [`ParseOptions::unknown_tags_close_groups`] |
 //! | a tag at most once per message, or per group instance (TV §4.3.2) | not checked; see below |
 //!
 //! Duplicate tags are seen in the wild, whether to tolerate them is a matter of
@@ -46,6 +47,58 @@ pub(crate) enum Framing {
   Fragment,
 }
 
+/// Choices about rules that counterparties commonly break, for
+/// [`Message::parse_with`] and [`FixDecoder`](crate::codec::FixDecoder). The
+/// default is the TagValue rule in each case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ParseOptions {
+  /// Each group instance must begin with the group's delimiter, its first
+  /// field (TagValue §4.3.6.2); one that does not is rejected with reason 15.
+  ///
+  /// Off, an instance begins at the first member field after the NumInGroup,
+  /// or at a member field the current instance already has. That recovers
+  /// instances whose fields are merely shuffled. It cannot tell where an
+  /// instance begins when the field that begins it is absent from the one
+  /// before — `600=A|624=1|600=B` is two instances, but in
+  /// `600=A|624=2|600=B`, if the first instance has no 624, the 624 is still
+  /// read as the first instance's.
+  pub require_group_delimiter_first: bool,
+  /// A tag the dictionary does not define ends any open repeating group, and
+  /// is read as a field of the message (or of the enclosing instance). A
+  /// custom tag inside a group instance therefore ends the group early, and
+  /// the instances after it fail the NumInGroup count (reason 16).
+  ///
+  /// Off, an unknown tag inside a group is placed by what follows it:
+  ///
+  /// 1. a field that continues the current instance, or begins the next:
+  ///    the unknown tag is in the instance;
+  /// 2. a field that ends the group: the unknown tag is in the instance only
+  ///    if an earlier instance of the group had it too, and otherwise follows
+  ///    the group. Custom tags are far more common at the top level, so a tag
+  ///    after a group's last instance is taken to be one unless the group's
+  ///    own instances say otherwise.
+  ///
+  /// A run of unknown tags is placed together, by the field after the run;
+  /// under rule 2 the leading tags an earlier instance had stay in it. In
+  /// nested groups, rule 2 applies at each group the next field ends. An
+  /// unknown tag before a group's first instance has begun still ends it.
+  ///
+  /// Either way the tag is kept, and a message re-encodes to the same bytes:
+  /// only where a read finds it differs. Adding the tag to the dictionary
+  /// removes the guesswork.
+  pub unknown_tags_close_groups: bool,
+}
+
+impl Default for ParseOptions {
+  fn default() -> Self {
+    Self {
+      require_group_delimiter_first: true,
+      unknown_tags_close_groups: true,
+    }
+  }
+}
+
 /// An open repeating group.
 struct Frame {
   group: GroupIdx,
@@ -57,11 +110,19 @@ struct Frame {
   count: u64,
   /// Depth of the Group entry; its instances are one deeper.
   depth: u8,
+  /// The member tags the current instance has, when instances are found by
+  /// repetition rather than by their delimiter.
+  seen: Vec<u32>,
+  /// Unknown tags held in the current instance, and in earlier ones, when
+  /// unknown tags do not close groups.
+  unknown_here: Vec<u32>,
+  unknown_before: Vec<u32>,
 }
 
 struct Parser<'d> {
   dict: &'d Dictionary,
   framing: Framing,
+  options: ParseOptions,
   msg: Message,
   stack: Vec<Frame>,
   region: Region,
@@ -73,6 +134,9 @@ struct Parser<'d> {
   body_length: Option<(u64, usize)>,
   /// Where each field's terminating delimiter is, when asked to record them.
   terminators: Option<Vec<usize>>,
+  /// Unknown tags read while a group is open, waiting for the next known tag
+  /// to say where they belong.
+  pending: Vec<Entry>,
 }
 
 impl Message {
@@ -88,8 +152,30 @@ impl Message {
     dict: &Arc<Dictionary>,
     wire: impl Into<Bytes>,
   ) -> Result<Message, ParseError> {
-    let wire = wire.into();
-    let (msg, _) = Parser::new(dict, Framing::Strict).run(wire, SOH)?;
+    Self::parse_with(dict, wire, SOH, ParseOptions::default())
+  }
+
+  /// Parse a complete message delimited by `delimiter`, as
+  /// [`parse`](Self::parse) does for SOH and
+  /// [`parse_delimited`](Self::parse_delimited) for anything else, holding it
+  /// to the rules `options` chooses.
+  pub fn parse_with(
+    dict: &Arc<Dictionary>,
+    wire: impl Into<Bytes>,
+    delimiter: u8,
+    options: ParseOptions,
+  ) -> Result<Message, ParseError> {
+    if delimiter != SOH {
+      return Self::parse_copy(
+        dict,
+        &wire.into(),
+        delimiter,
+        Framing::Strict,
+        options,
+      );
+    }
+    let (msg, _) =
+      Parser::new(dict, Framing::Strict, options).run(wire.into(), SOH)?;
     Ok(msg)
   }
 
@@ -106,7 +192,13 @@ impl Message {
     bytes: &[u8],
     delimiter: u8,
   ) -> Result<Message, ParseError> {
-    Self::parse_copy(dict, bytes, delimiter, Framing::Strict)
+    Self::parse_copy(
+      dict,
+      bytes,
+      delimiter,
+      Framing::Strict,
+      ParseOptions::default(),
+    )
   }
 
   /// Parse a fragment of a message as a person would type it: `35=D|55=X|...`,
@@ -121,7 +213,13 @@ impl Message {
     bytes: &[u8],
     delimiter: u8,
   ) -> Result<Message, ParseError> {
-    Self::parse_copy(dict, bytes, delimiter, Framing::Fragment)
+    Self::parse_copy(
+      dict,
+      bytes,
+      delimiter,
+      Framing::Fragment,
+      ParseOptions::default(),
+    )
   }
 
   fn parse_copy(
@@ -129,13 +227,14 @@ impl Message {
     bytes: &[u8],
     delimiter: u8,
     framing: Framing,
+    options: ParseOptions,
   ) -> Result<Message, ParseError> {
     let mut buf = BytesMut::from(bytes);
     // A fragment may stop without a final delimiter.
     if framing == Framing::Fragment && buf.last() != Some(&delimiter) {
       buf.extend_from_slice(&[delimiter]);
     }
-    let mut parser = Parser::new(dict, framing);
+    let mut parser = Parser::new(dict, framing, options);
     parser.terminators = Some(Vec::new());
     let (mut msg, terminators) = parser.run(buf.clone().freeze(), delimiter)?;
     if delimiter != SOH {
@@ -155,10 +254,15 @@ impl Message {
 }
 
 impl<'d> Parser<'d> {
-  fn new(dict: &'d Arc<Dictionary>, framing: Framing) -> Self {
+  fn new(
+    dict: &'d Arc<Dictionary>,
+    framing: Framing,
+    options: ParseOptions,
+  ) -> Self {
     Self {
       dict,
       framing,
+      options,
       msg: Message {
         dict: dict.clone(),
         msg_def: None,
@@ -175,11 +279,44 @@ impl<'d> Parser<'d> {
       checksum: None,
       body_length: None,
       terminators: None,
+      pending: Vec::new(),
     }
   }
 
+  /// Parse `wire`. A failure carries the bytes, and — if it is a rejectable
+  /// one — the header fields a Reject needs, read by [`scan`].
+  ///
+  /// Parsing stops at the first error, which may come before the framing has
+  /// been checked. A rejectable error is only trusted once [`scan`] has checked
+  /// it: if the frame is in fact garbled, a bit flipped in transit, it is
+  /// reported as garbled (FIX Session Layer §4.5.2) so that it is ignored and
+  /// recovered by resend rather than rejected and lost.
   #[allow(clippy::type_complexity)]
   fn run(
+    self,
+    wire: Bytes,
+    delim: u8,
+  ) -> Result<(Message, Option<Vec<usize>>), ParseError> {
+    let dict = self.dict;
+    let framing = self.framing;
+    self.run_inner(wire.clone(), delim).map_err(|mut e| {
+      if !e.is_garbled() {
+        match scan(dict, &wire, delim, framing) {
+          Ok(header) => {
+            e.msg_seq_num = header.msg_seq_num;
+            e.msg_type = header.msg_type;
+            e.poss_dup = header.poss_dup;
+          }
+          Err(garbled) => e = garbled,
+        }
+      }
+      e.wire = wire;
+      e
+    })
+  }
+
+  #[allow(clippy::type_complexity)]
+  fn run_inner(
     mut self,
     wire: Bytes,
     delim: u8,
@@ -262,7 +399,12 @@ impl<'d> Parser<'d> {
         off: field_start as u32,
         len: (val_end - val_start) as u32,
       };
-      self.push(entry, value)?;
+      if self.holds(tag, kind) {
+        self.pending.push(entry);
+      } else {
+        self.place_pending(Some(tag))?;
+        self.push(entry, value)?;
+      }
 
       if let Some(t) = &mut self.terminators {
         t.push(val_end);
@@ -279,6 +421,7 @@ impl<'d> Parser<'d> {
     if pos != buf.len() {
       return Err(ParseError::garbled("bytes after CheckSum(10)"));
     }
+    self.place_pending(None)?;
     while !self.stack.is_empty() {
       self.close_group()?;
     }
@@ -427,8 +570,19 @@ impl<'d> Parser<'d> {
 
     let dict = self.dict;
     // Which open group, if any, does this field belong to?
-    while let Some(frame) = self.stack.last() {
+    while let Some(frame) = self.stack.last_mut() {
       let def = dict.group(frame.group);
+      if !self.options.require_group_delimiter_first
+        && (tag == def.delimiter || def.members.contains_key(&tag))
+      {
+        // Instances are found by repetition: a member the current instance
+        // already has begins the next.
+        if frame.instance.is_none() || frame.seen.contains(&tag) {
+          self.start_instance(tag)?;
+        }
+        self.stack.last_mut().expect("open").seen.push(tag);
+        break;
+      }
       if tag == def.delimiter {
         self.start_instance(tag)?;
         break;
@@ -521,6 +675,9 @@ impl<'d> Parser<'d> {
             declared,
             count: 0,
             depth,
+            seen: Vec::new(),
+            unknown_here: Vec::new(),
+            unknown_before: Vec::new(),
           });
         }
       }
@@ -572,6 +729,9 @@ impl<'d> Parser<'d> {
     }
     frame.count += 1;
     frame.instance = Some(tape_len);
+    frame.seen.clear();
+    let here = std::mem::take(&mut frame.unknown_here);
+    frame.unknown_before.extend(here);
     let depth = frame.depth + 1;
     self.msg.tape.push(Entry {
       kind: Kind::Instance,
@@ -589,6 +749,74 @@ impl<'d> Parser<'d> {
     {
       self.msg.tape[i].len = (len - i) as u32;
     }
+  }
+
+  /// Whether to hold this field back until the next known one says where it
+  /// belongs: an unknown tag, inside a group instance, when unknown tags do
+  /// not close groups.
+  fn holds(&self, tag: u32, kind: Kind) -> bool {
+    !self.options.unknown_tags_close_groups
+      && kind == Kind::Field
+      && self.stack.last().is_some_and(|f| f.instance.is_some())
+      && !self.dict.is_known(tag)
+  }
+
+  /// How many open groups a field with `tag` leaves open: it belongs to the
+  /// innermost group that has it as a member, and ends those inside that.
+  fn groups_kept_by(&self, tag: u32) -> usize {
+    self
+      .stack
+      .iter()
+      .rposition(|f| {
+        let def = self.dict.group(f.group);
+        tag == def.delimiter || def.members.contains_key(&tag)
+      })
+      .map_or(0, |i| i + 1)
+  }
+
+  /// Place the unknown tags held back, now that the field after them, `next`,
+  /// is known: `None` at the end of the message. See
+  /// [`ParseOptions::unknown_tags_close_groups`] for the rules.
+  fn place_pending(&mut self, next: Option<u32>) -> Result<(), ParseError> {
+    if self.pending.is_empty() {
+      return Ok(());
+    }
+    let pending = std::mem::take(&mut self.pending);
+    let keep = next.map_or(0, |tag| self.groups_kept_by(tag));
+    let mut rest = &pending[..];
+
+    // Each group `next` ends keeps the leading tags an earlier instance had.
+    while self.stack.len() > keep {
+      let frame = self.stack.last().expect("an open group");
+      let n = rest
+        .iter()
+        .take_while(|e| frame.unknown_before.contains(&e.tag))
+        .count();
+      for &entry in &rest[..n] {
+        self.put_in_instance(entry);
+      }
+      rest = &rest[n..];
+      self.close_group()?;
+    }
+
+    // The rest belong to the group `next` continues, or to the message.
+    for &entry in rest {
+      if self.stack.is_empty() {
+        // An unknown tag opens no group, so its value is not needed.
+        self.push(entry, b"")?;
+      } else {
+        self.put_in_instance(entry);
+      }
+    }
+    Ok(())
+  }
+
+  /// Add a held-back unknown tag to the innermost open instance.
+  fn put_in_instance(&mut self, mut entry: Entry) {
+    let frame = self.stack.last_mut().expect("an open group");
+    entry.depth = frame.depth + 1;
+    frame.unknown_here.push(entry.tag);
+    self.msg.tape.push(entry);
   }
 
   fn close_group(&mut self) -> Result<(), ParseError> {
@@ -662,6 +890,152 @@ impl<'d> Parser<'d> {
       Region::Trailer => {}
     }
   }
+}
+
+/// The header fields a Reject refers to.
+#[derive(Default)]
+struct ScannedHeader {
+  msg_seq_num: Option<u64>,
+  msg_type: Option<String>,
+  poss_dup: bool,
+}
+
+/// Check the framing of a message the parser has found rejectable, and read
+/// what a Reject needs from its header.
+///
+/// Only the tokenising and framing rules apply here: each field is
+/// `tag=value` and delimited, a data field is exactly its Length's bytes, 8, 9
+/// and 35 come first and 10 last, and BodyLength and CheckSum are right. Any
+/// failure is garbled. Everything else — the rule the parser objected to among
+/// it — is ignored, so that the fields after it can still be read.
+fn scan(
+  dict: &Dictionary,
+  buf: &[u8],
+  delim: u8,
+  framing: Framing,
+) -> Result<ScannedHeader, ParseError> {
+  let strict = framing == Framing::Strict;
+  let mut header = ScannedHeader::default();
+  let mut pos = 0;
+  let mut ordinal = 0;
+  let mut pending_data: Option<(u32, usize)> = None;
+  let mut body_length: Option<(u64, usize)> = None;
+  let mut checksum: Option<(usize, u8)> = None;
+
+  while pos < buf.len() {
+    let field_start = pos;
+    let (tag, val_start) = parse_tag(buf, pos, delim)?;
+    let val_end = match pending_data.take() {
+      // A data field out of place is the parser's to reject; here it reads
+      // as an ordinary field.
+      Some((data_tag, n)) if tag == data_tag => val_start
+        .checked_add(n)
+        .filter(|&e| e < buf.len() && buf[e] == delim)
+        .ok_or_else(|| {
+          ParseError::garbled(format!("data field {tag} is not {n} bytes long"))
+        })?,
+      _ => {
+        let len = buf[val_start..]
+          .iter()
+          .position(|&c| c == delim)
+          .ok_or_else(|| {
+            ParseError::garbled(format!(
+              "field {tag} has no terminating delimiter"
+            ))
+          })?;
+        val_start + len
+      }
+    };
+    let value = &buf[val_start..val_end];
+    if let FieldKind::DataLength { data } = dict.kind(tag)
+      && let Ok(n) = parse_uint_value(value)
+    {
+      pending_data = Some((data, n as usize));
+    }
+
+    if strict {
+      let expected = [8, 9, 35].get(ordinal).copied();
+      if let Some(expected) = expected
+        && tag != expected
+      {
+        return Err(ParseError::garbled(format!(
+          "field {} must be {expected}, not {tag}",
+          ordinal + 1
+        )));
+      }
+    }
+    ordinal += 1;
+
+    match tag {
+      8 if strict
+        && ordinal == 1
+        && value != dict.begin_string().as_bytes() =>
+      {
+        return Err(ParseError::garbled(format!(
+          "BeginString(8) is {}, expected {}",
+          String::from_utf8_lossy(value),
+          dict.begin_string()
+        )));
+      }
+      9 if strict && ordinal == 2 => {
+        let declared = parse_uint_value(value)
+          .map_err(|_| ParseError::garbled("BodyLength(9) is not a number"))?;
+        body_length = Some((declared, val_end + 1));
+      }
+      34 if header.msg_seq_num.is_none() => {
+        header.msg_seq_num = parse_uint_value(value).ok();
+      }
+      35 if header.msg_type.is_none() => {
+        header.msg_type = Some(String::from_utf8_lossy(value).into_owned());
+      }
+      43 => header.poss_dup = value == b"Y",
+      10 if strict => {
+        let sum = match value {
+          [a, b, c] if value.iter().all(u8::is_ascii_digit) => {
+            (a - b'0') as u32 * 100 + (b - b'0') as u32 * 10 + (c - b'0') as u32
+          }
+          _ => {
+            return Err(ParseError::garbled(
+              "CheckSum(10) is not three digits",
+            ));
+          }
+        };
+        let sum = u8::try_from(sum)
+          .map_err(|_| ParseError::garbled("CheckSum(10) exceeds 255"))?;
+        checksum = Some((field_start, sum));
+        pos = val_end + 1;
+        break;
+      }
+      _ => {}
+    }
+    pos = val_end + 1;
+  }
+
+  if !strict {
+    return Ok(header);
+  }
+  if pos != buf.len() {
+    return Err(ParseError::garbled("bytes after CheckSum(10)"));
+  }
+  let Some((checksum_at, checksum)) = checksum else {
+    return Err(ParseError::garbled("no CheckSum(10)"));
+  };
+  if let Some((declared, body_start)) = body_length
+    && declared != (checksum_at - body_start) as u64
+  {
+    return Err(ParseError::garbled(format!(
+      "BodyLength(9) is {declared} but the body is {} bytes",
+      checksum_at - body_start
+    )));
+  }
+  let actual =
+    super::encode::soh_checksum(&buf[..checksum_at], ordinal - 1, delim);
+  if actual != checksum {
+    return Err(ParseError::garbled(format!(
+      "CheckSum(10) is {checksum:03} but the message sums to {actual:03}"
+    )));
+  }
+  Ok(header)
 }
 
 /// Parse `tag=` at `pos`; returns the tag and where its value starts.

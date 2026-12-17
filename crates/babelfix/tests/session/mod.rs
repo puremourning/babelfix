@@ -76,6 +76,7 @@ impl SessionOptions {
       dict: fix_version,
       heartbeat_interval: self.heartbeat_interval,
       time_precision: self.time_precision,
+      policy: Default::default(),
     })
     .resume(fix::session::Resume {
       next_out_seq_num: self.next_out_seq_num,

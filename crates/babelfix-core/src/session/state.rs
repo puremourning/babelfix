@@ -1,9 +1,11 @@
 //! The session state machine proper. It performs no I/O: it writes messages
 //! and events into a [`SessionOutput`].
 
+use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::time::Instant;
 
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use super::fields::*;
 use super::replay::{Replay, ReplayStep};
@@ -11,7 +13,7 @@ use super::{
   Command, Event, Progress, SessionConfig, SessionIdentifier, SessionOutput,
   Unstamped,
 };
-use crate::message::Message;
+use crate::message::{FieldError, Message, ParseError, reject_reason};
 use crate::time::MAX_LEN;
 use crate::{Error, Result};
 
@@ -108,6 +110,9 @@ pub struct SessionState {
   /// The peer sent a Logout that arrived inside a sequence gap. It is
   /// acknowledged, and the session ended, once the gap has been recovered.
   peer_logout_pending: bool,
+  /// ResendRequests that arrived while a replay was in progress, answered in
+  /// turn as each completes.
+  pending_resends: VecDeque<Message>,
 
   timers: Timers,
   /// Makes `TestReqID`s unique without reading a clock, which also makes them
@@ -166,6 +171,7 @@ impl SessionState {
       recovery_tr_id: None,
       replay: None,
       peer_logout_pending: false,
+      pending_resends: VecDeque::new(),
       timers,
       test_request_seq: 0,
     }
@@ -646,6 +652,17 @@ impl SessionState {
       }
     }
 
+    // A ResendRequest that arrived during that replay is answered next. Its
+    // range was checked when it arrived.
+    if self.closing.is_none()
+      && let Some(rr) = self.pending_resends.pop_front()
+    {
+      let begin_seq_no = rr.body().req(BeginSeqNo)?;
+      let end_seq_no = rr.body().req(EndSeqNo)?;
+      self.start_replay(&rr, begin_seq_no, end_seq_no, out)?;
+      return Ok(Progress::Continue);
+    }
+
     // Re-synchronise: the peer's answer to this tells us the replay landed.
     if self.closing.is_none() {
       self.request_sync_test_request(out)?;
@@ -657,57 +674,95 @@ impl SessionState {
   // Inbound protocol handling
   // ---------------------------------------------------------------------
 
-  /// Read `NewSeqNo` from an inbound SequenceReset(35=4).
+  /// Feed a frame the decoder could not parse: what
+  /// [`FixDecoder::decode`](crate::codec::FixDecoder::decode) reported as an
+  /// [`Error::Parse`](crate::Error::Parse).
   ///
-  /// Only the gap fill form is supported. A SequenceReset-Reset — GapFillFlag
-  /// of "N", or absent, which the specification defines as the default — asks
-  /// the peer to accept a new sequence number without regard to the message's
-  /// own, and is rejected.
-  fn gap_fill_new_seq_num(msg: &Message) -> Result<u64> {
-    if msg.body().get(GapFillFlag)? != Some(true) {
-      return Err(Error::protocol_violation(
-        "Sequence reset message is garbage and not supported",
-      ));
-    }
-    Ok(msg.body().req(NewSeqNo)?)
-  }
-
-  fn handle_session_message(
+  /// A garbled frame is ignored and does not consume a sequence number: the
+  /// next valid message reveals the gap, and recovery fetches it again (FIX
+  /// Session Layer §4.5.2). Any other is subject to the usual sequence checks
+  /// and, if it is the message expected, answered with a Reject(35=3) and
+  /// counted (§4.5.4). One with no readable `MsgSeqNum` ends the session
+  /// (§4.5.3).
+  pub fn on_invalid_message(
     &mut self,
-    msg: Message,
+    error: &ParseError,
     now: Instant,
     out: &mut impl SessionOutput,
   ) -> Result<Progress> {
-    let msg_seq_num = msg.header().req(MsgSeqNum)?;
+    // Bytes arrived: the peer is there, whatever it sent.
+    self.timers.reset_in(now);
 
-    // A SequenceReset-GapFill stands in for the messages it skips over, so it
-    // occupies a slot in the stream and is subject to the same sequence checks
-    // as any other message. Accepting one differs only in where the expected
-    // inbound sequence number lands: at NewSeqNo rather than one further on.
-    let gap_fill_new_seq_num = if msg.msg_type() == "4" {
-      Some(Self::gap_fill_new_seq_num(&msg)?)
-    } else {
-      None
+    out.event(Event::InvalidMessageReceived(error))?;
+    if self.closing.is_some() {
+      debug!("Ignoring an invalid message while closing: {error}");
+      return Ok(Progress::Continue);
+    }
+    if error.is_garbled() {
+      warn!("Ignoring {error}: {}", error.wire_display());
+      return Ok(Progress::Continue);
+    }
+    let Some(msg_seq_num) = error.msg_seq_num else {
+      self.missing_seq_num(
+        error.msg_type.as_deref().unwrap_or("?"),
+        now,
+        out,
+      )?;
+      return Ok(Progress::Continue);
     };
+    match self.check_sequence(msg_seq_num, error.poss_dup, now, out)? {
+      Sequence::Expected => {}
+      // A rejectable message inside a gap is discarded like any other: the
+      // peer resends it, and it is rejected then, in sequence.
+      Sequence::Gap | Sequence::Stale => return Ok(Progress::Continue),
+    }
 
+    self.advance_in(msg_seq_num + 1);
+    let rejection = Rejection {
+      reason: error.reject_reason.unwrap_or(reject_reason::OTHER),
+      ref_tag: error.tag,
+      text: error.message.clone(),
+    };
+    debug!("Rejected message: {}", error.wire_display());
+    self.reject(
+      msg_seq_num,
+      error.msg_type.as_deref(),
+      rejection,
+      true,
+      out,
+    )?;
+    self.after_in_sequence(now, out)?;
+    Ok(Progress::Continue)
+  }
+
+  /// A message without a usable `MsgSeqNum` "likely indicates a serious
+  /// application error": log out, naming the field (FIX Session Layer
+  /// §4.5.3).
+  fn missing_seq_num(
+    &mut self,
+    msg_type: &str,
+    now: Instant,
+    out: &mut impl SessionOutput,
+  ) -> Result<()> {
+    error!("{msg_type} message has no valid MsgSeqNum(34); logging out");
+    self.request_logout(
+      &format!("MsgSeqNum(34) missing or invalid on MsgType(35)={msg_type}"),
+      now,
+      out,
+    )
+  }
+
+  /// Compare an inbound `MsgSeqNum` with the one expected, and act on any
+  /// difference.
+  fn check_sequence(
+    &mut self,
+    msg_seq_num: u64,
+    poss_dup: bool,
+    now: Instant,
+    out: &mut impl SessionOutput,
+  ) -> Result<Sequence> {
     match msg_seq_num.cmp(&self.next_in_seq_num) {
-      std::cmp::Ordering::Equal => {
-        if let Some(new_seq_num) = gap_fill_new_seq_num {
-          if new_seq_num <= msg_seq_num {
-            return Err(Error::protocol_violation(format!(
-              "Invalid NewSeqNo in GapFill; expected greater than {} but got {}",
-              msg_seq_num, new_seq_num
-            )));
-          }
-          info!(
-            "GapFill received, advancing next_in_seq_num to {}",
-            new_seq_num
-          );
-          self.next_in_seq_num = new_seq_num;
-        } else {
-          self.next_in_seq_num += 1;
-        }
-      }
+      std::cmp::Ordering::Equal => Ok(Sequence::Expected),
       std::cmp::Ordering::Greater => {
         // A gap. Request everything from the first missing message onwards
         // with an open-ended EndSeqNo of 0, and discard this message and every
@@ -723,7 +778,119 @@ impl SessionState {
           self.rerequest_in_progress = Some(msg_seq_num);
           self.request(rr, out)?;
         }
+        Ok(Sequence::Gap)
+      }
+      // A retransmission of something already received: ignore it (FIX
+      // Session Layer §4.8.7).
+      std::cmp::Ordering::Less if poss_dup => {
+        debug!(
+          "Ignoring possible duplicate {msg_seq_num}; expecting {}",
+          self.next_in_seq_num
+        );
+        Ok(Sequence::Stale)
+      }
+      std::cmp::Ordering::Less => {
+        // One of the two peers has lost session state and the connection is no
+        // longer recoverable (§4.8.1).
+        self.request_logout(
+          &format!(
+            "Invalid MsgSeqNum; too low. Expected {} but got {}.",
+            self.next_in_seq_num, msg_seq_num
+          ),
+          now,
+          out,
+        )?;
+        Ok(Sequence::Stale)
+      }
+    }
+  }
 
+  /// Move the expected inbound sequence number on, past an in-sequence
+  /// message, and notice the end of a recovery.
+  fn advance_in(&mut self, next_in_seq_num: u64) {
+    self.next_in_seq_num = next_in_seq_num;
+    if self
+      .rerequest_in_progress
+      .is_some_and(|replay_seq| self.next_in_seq_num >= replay_seq)
+    {
+      self.rerequest_in_progress = None;
+    }
+  }
+
+  /// What follows any in-sequence message: a Logout deferred by a gap can be
+  /// acknowledged once the gap has closed.
+  fn after_in_sequence(
+    &mut self,
+    now: Instant,
+    out: &mut impl SessionOutput,
+  ) -> Result<()> {
+    if self.peer_logout_pending && self.rerequest_in_progress.is_none() {
+      self.request_logout(
+        "Logout message received. Closing session.",
+        now,
+        out,
+      )?;
+    }
+    Ok(())
+  }
+
+  /// Where an in-sequence message moves the expected inbound sequence number:
+  /// one on, or for a SequenceReset-GapFill, to its `NewSeqNo`.
+  fn next_in_after(msg: &Message, msg_seq_num: u64) -> Fallible<u64> {
+    if msg.msg_type() != "4" {
+      return Ok(msg_seq_num + 1);
+    }
+    // Only a malformed flag gets this far; Reset was dealt with earlier.
+    msg.body().get(GapFillFlag)?;
+    let new_seq_num = msg.body().req(NewSeqNo)?;
+    if new_seq_num <= msg_seq_num {
+      return Err(
+        Rejection {
+          reason: reject_reason::VALUE_IS_INCORRECT,
+          ref_tag: Some(NewSeqNo.tag()),
+          text: format!(
+            "NewSeqNo(36) {new_seq_num} is not beyond MsgSeqNum(34) {msg_seq_num}"
+          )
+          .into(),
+        }
+        .into(),
+      );
+    }
+    info!("GapFill received, advancing next_in_seq_num to {new_seq_num}");
+    Ok(new_seq_num)
+  }
+
+  fn handle_session_message(
+    &mut self,
+    msg: Message,
+    now: Instant,
+    out: &mut impl SessionOutput,
+  ) -> Result<Progress> {
+    let Ok(msg_seq_num) = msg.header().req(MsgSeqNum) else {
+      self.missing_seq_num(msg.msg_type(), now, out)?;
+      return Ok(Progress::Continue);
+    };
+
+    // A SequenceReset-Reset — GapFillFlag of "N", or absent, which the
+    // specification defines as the default — asks us to accept a new sequence
+    // number without regard to the message's own. It is not supported.
+    if msg.msg_type() == "4"
+      && matches!(msg.body().get(GapFillFlag), Ok(None | Some(false)))
+    {
+      error!("SequenceReset-Reset received; logging out");
+      self.request_logout(
+        "SequenceReset-Reset (GapFillFlag(123) not Y) is not supported",
+        now,
+        out,
+      )?;
+      return Ok(Progress::Continue);
+    }
+
+    let poss_dup = matches!(msg.header().get(PossDupFlag), Ok(Some(true)));
+    match self.check_sequence(msg_seq_num, poss_dup, now, out)? {
+      Sequence::Expected => {}
+      Sequence::Stale => return Ok(Progress::Continue),
+      Sequence::Gap => {
         // ResendRequest and Logout are the exceptions to discarding. Neither
         // is ever retransmitted — the peer gap fills over them instead — so
         // discarding one loses it for good, and this is the only opportunity
@@ -732,7 +899,7 @@ impl SessionState {
         return match msg.msg_type() {
           // Service the retransmission the peer asked for. Our own request for
           // the messages we are missing has already been asked for above.
-          "2" => self.dispatch_message(msg, false, now, out),
+          "2" => self.dispatch_message(msg, msg_seq_num, false, now, out),
           // The messages still missing precede the Logout, so acknowledging it
           // now would abandon them. Recover first, acknowledge afterwards.
           "5" => {
@@ -743,55 +910,66 @@ impl SessionState {
           _ => Ok(Progress::Continue),
         };
       }
-      std::cmp::Ordering::Less => {
-        // One of the two peers has lost session state and the connection is no
-        // longer recoverable.
-        self.request_logout(
-          &format!(
-            "Invalid MsgSeqNum; too low. Expected {} but got {}.",
-            self.next_in_seq_num, msg_seq_num
-          ),
-          now,
-          out,
-        )?;
-        return Ok(Progress::Continue);
+    }
+
+    // In sequence: the message consumes its number, whether it is acted on or
+    // rejected (FIX Session Layer §4.5.4). A SequenceReset-GapFill stands in
+    // for the messages it skips over, so it is subject to the same checks as
+    // any other message; accepting one differs only in where the expected
+    // inbound sequence number lands.
+    let progress = match Self::next_in_after(&msg, msg_seq_num) {
+      Ok(next_in_seq_num) => {
+        self.advance_in(next_in_seq_num);
+        // TODO: Validate message matches session_id
+        self.dispatch_message(msg, msg_seq_num, true, now, out)?
       }
-    }
-
-    if self
-      .rerequest_in_progress
-      .is_some_and(|replay_seq| self.next_in_seq_num >= replay_seq)
-    {
-      self.rerequest_in_progress = None;
-    }
-
-    // TODO: Validate message matches session_id
-    // The dispatch result decides whether the session continues.
-    if self.dispatch_message(msg, true, now, out)?.is_close() {
+      Err(Fault::Reject(rejection)) => {
+        self.advance_in(msg_seq_num + 1);
+        self.reject(msg_seq_num, Some(msg.msg_type()), rejection, true, out)?;
+        Progress::Continue
+      }
+      Err(Fault::Fatal(e)) => return Err(e),
+    };
+    if progress.is_close() {
       return Ok(Progress::Close);
     }
-
-    // The gap that deferred a Logout acknowledgement has now closed.
-    if self.peer_logout_pending && self.rerequest_in_progress.is_none() {
-      self.request_logout(
-        "Logout message received. Closing session.",
-        now,
-        out,
-      )?;
-    }
-
+    self.after_in_sequence(now, out)?;
     Ok(Progress::Continue)
   }
 
-  /// Act on a message. `in_sequence` is false for the ResendRequest serviced
-  /// from inside a gap, which does not consume its sequence number.
+  /// Act on a message, or reject it. `in_sequence` is false for the
+  /// ResendRequest serviced from inside a gap, which does not consume its
+  /// sequence number.
   fn dispatch_message(
     &mut self,
     msg: Message,
+    msg_seq_num: u64,
     in_sequence: bool,
     now: Instant,
     out: &mut impl SessionOutput,
   ) -> Result<Progress> {
+    match self.act_on(&msg, msg_seq_num, in_sequence, now, out) {
+      Ok(progress) => Ok(progress),
+      Err(Fault::Reject(rejection)) => {
+        let msg_type = Some(msg.msg_type());
+        self.reject(msg_seq_num, msg_type, rejection, in_sequence, out)?;
+        Ok(Progress::Continue)
+      }
+      Err(Fault::Fatal(e)) => Err(e),
+    }
+  }
+
+  fn act_on(
+    &mut self,
+    msg: &Message,
+    msg_seq_num: u64,
+    in_sequence: bool,
+    now: Instant,
+    out: &mut impl SessionOutput,
+  ) -> Fallible<Progress> {
+    if self.config.policy.validate_strict {
+      msg.validate_strict()?;
+    }
     match msg.msg_type() {
       "A" => {
         // we already mostly handled this
@@ -811,33 +989,38 @@ impl SessionState {
       }
       // TestRequest
       "1" => {
+        let test_req_id = msg.body().req(TestReqID)?;
         let mut heartbeat = self.message(msg_type::Heartbeat);
-        heartbeat
-          .body_mut()
-          .set(TestReqID, msg.body().req(TestReqID)?);
+        heartbeat.body_mut().set(TestReqID, test_req_id);
         self.request(heartbeat, out)?;
       }
       // ResendRequest
       "2" => {
         let begin_seq_no = msg.body().req(BeginSeqNo)?;
         let end_seq_no = msg.body().req(EndSeqNo)?;
-        if self.replay.is_some() {
-          return Err(Error::protocol_violation(
-            "ResendRequest while a resend is already in progress",
+        if begin_seq_no == 0 {
+          return Err(Fault::value_is_incorrect(
+            BeginSeqNo.tag(),
+            "BeginSeqNo(7) must be at least 1",
           ));
         }
-        let replay =
-          Replay::start(begin_seq_no, end_seq_no, self.highest_sent + 1)?;
-        let (begin_seq_no, end_seq_no) =
-          (replay.begin_seq_no, replay.end_seq_no);
-        // Nothing queued behind the replay may reuse a number inside it.
-        self.highest_accepted = self.highest_accepted.max(end_seq_no);
-        self.replay = Some(replay);
-        out.event(Event::ResendRequest {
-          resend_request: &msg,
-          begin_seq_no,
-          end_seq_no,
-        })?;
+        if end_seq_no != 0 && end_seq_no < begin_seq_no {
+          return Err(Fault::value_is_incorrect(
+            EndSeqNo.tag(),
+            "EndSeqNo(16) is before BeginSeqNo(7)",
+          ));
+        }
+        if self.replay.is_some() {
+          // One replay at a time: this one starts when the current one
+          // completes (TC 20).
+          info!(
+            "ResendRequest for {begin_seq_no}..={end_seq_no} queued behind \
+             the replay in progress"
+          );
+          self.pending_resends.push_back(msg.clone());
+        } else {
+          self.start_replay(msg, begin_seq_no, end_seq_no, out)?;
+        }
       }
       // Logout
       "5" => {
@@ -850,18 +1033,29 @@ impl SessionState {
       // Reject: about a message of ours, so the application needs to see it.
       "3" => {
         out.event(Event::MessageReceived {
-          seq_num: msg.header().req(MsgSeqNum)?,
-          msg: &msg,
+          seq_num: msg_seq_num,
+          msg,
         })?;
         return Ok(Progress::Continue);
       }
       _ if msg.is_admin() => {
         // Nothing to do for other admin messages.
       }
-      &_ => {
+      msg_type => {
+        if msg.msg_def.is_none() && self.config.policy.reject_unknown_msg_types
+        {
+          return Err(
+            Rejection {
+              reason: reject_reason::INVALID_MSG_TYPE,
+              ref_tag: Some(35),
+              text: format!("MsgType(35) {msg_type} is not supported").into(),
+            }
+            .into(),
+          );
+        }
         out.event(Event::MessageReceived {
-          seq_num: msg.header().req(MsgSeqNum)?,
-          msg: &msg,
+          seq_num: msg_seq_num,
+          msg,
         })?;
         return Ok(Progress::Continue);
       }
@@ -873,5 +1067,138 @@ impl SessionState {
       })?;
     }
     Ok(Progress::Continue)
+  }
+
+  /// Begin answering the peer's ResendRequest for `begin_seq_no..=end_seq_no`.
+  fn start_replay(
+    &mut self,
+    resend_request: &Message,
+    begin_seq_no: u64,
+    end_seq_no: u64,
+    out: &mut impl SessionOutput,
+  ) -> Result<()> {
+    let replay =
+      Replay::start(begin_seq_no, end_seq_no, self.highest_sent + 1)?;
+    let (begin_seq_no, end_seq_no) = (replay.begin_seq_no, replay.end_seq_no);
+    // Nothing queued behind the replay may reuse a number inside it.
+    self.highest_accepted = self.highest_accepted.max(end_seq_no);
+    self.replay = Some(replay);
+    out.event(Event::ResendRequest {
+      resend_request,
+      begin_seq_no,
+      end_seq_no,
+    })
+  }
+
+  /// Ask for a Reject(35=3) of the message numbered `ref_seq_num`. If it was
+  /// in sequence, it has been counted, which the application hears about as it
+  /// does for any admin message.
+  fn reject(
+    &mut self,
+    ref_seq_num: u64,
+    ref_msg_type: Option<&str>,
+    rejection: Rejection,
+    in_sequence: bool,
+    out: &mut impl SessionOutput,
+  ) -> Result<()> {
+    warn!(
+      "Rejecting message {ref_seq_num} ({}): {} (reason {}, tag {:?})",
+      ref_msg_type.unwrap_or("?"),
+      rejection.text,
+      rejection.reason,
+      rejection.ref_tag
+    );
+    let mut reject = self.message(msg_type::Reject);
+    {
+      let mut body = reject.body_mut();
+      body.set(RefSeqNum, ref_seq_num);
+      if let Some(tag) = rejection.ref_tag {
+        body.set(RefTagID, tag as u64);
+      }
+      // Both come from the peer's bytes, so may not be valid to send.
+      if let Some(msg_type) = ref_msg_type.filter(|t| !t.is_empty()) {
+        let _ = body.try_set(RefMsgType, msg_type);
+      }
+      body.set(SessionRejectReason, rejection.reason as u64);
+      let _ = body.try_set(Text, rejection.text.as_ref());
+    }
+    self.request(reject, out)?;
+    if in_sequence {
+      out.event(Event::InboundAdvanced {
+        next_in_seq_num: self.next_in_seq_num,
+      })?;
+    }
+    Ok(())
+  }
+}
+
+/// How an inbound `MsgSeqNum` compares with the one expected.
+enum Sequence {
+  /// It is the one expected: process it.
+  Expected,
+  /// Beyond it: recovery has been asked for, and the message is discarded.
+  Gap,
+  /// Below it: a duplicate to ignore, or the session is ending.
+  Stale,
+}
+
+/// The content of a Reject(35=3).
+struct Rejection {
+  reason: u32,
+  ref_tag: Option<u32>,
+  text: Cow<'static, str>,
+}
+
+/// Why an in-sequence inbound message was not acted on.
+enum Fault {
+  /// The message breaks a session rule: reject it, and carry on.
+  Reject(Rejection),
+  /// The session cannot carry on.
+  Fatal(Error),
+}
+
+type Fallible<T> = std::result::Result<T, Fault>;
+
+impl Fault {
+  fn value_is_incorrect(tag: u32, text: &'static str) -> Self {
+    Fault::Reject(Rejection {
+      reason: reject_reason::VALUE_IS_INCORRECT,
+      ref_tag: Some(tag),
+      text: text.into(),
+    })
+  }
+}
+
+impl From<Rejection> for Fault {
+  fn from(r: Rejection) -> Self {
+    Fault::Reject(r)
+  }
+}
+
+/// A field the session needed could not be read from the peer's message.
+impl From<FieldError> for Fault {
+  fn from(e: FieldError) -> Self {
+    Fault::Reject(Rejection {
+      reason: e.reject_reason(),
+      ref_tag: Some(e.tag),
+      text: e.to_string().into(),
+    })
+  }
+}
+
+/// A rule [`Message::validate_strict`] holds the message to was broken.
+impl From<ParseError> for Fault {
+  fn from(e: ParseError) -> Self {
+    Fault::Reject(Rejection {
+      reason: e.reject_reason.unwrap_or(reject_reason::OTHER),
+      ref_tag: e.tag,
+      text: e.message,
+    })
+  }
+}
+
+impl From<Error> for Fault {
+  fn from(e: Error) -> Self {
+    Fault::Fatal(e)
   }
 }

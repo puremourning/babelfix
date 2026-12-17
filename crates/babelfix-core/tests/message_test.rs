@@ -1000,12 +1000,18 @@ fn the_decoder_bounds_frame_length() {
     assert!(e.to_string().contains("byte limit"), "{e}");
   }
   // Bytes that never form a frame header are not buffered without bound.
-  let mut buf = BytesMut::from(&[b'x'; 64][..]);
+  let mut buf = BytesMut::from(&b"8="[..]);
+  buf.extend_from_slice(&[b'x'; 64]);
   let e = decoder()
     .with_max_frame_len(32)
     .decode(&mut buf)
     .unwrap_err();
   assert!(e.to_string().contains("byte limit"), "{e}");
+  // Bytes that cannot start one are not buffered at all.
+  let mut buf = BytesMut::from(&[b'x'; 64][..]);
+  let e = decoder().decode(&mut buf).unwrap_err();
+  assert!(e.to_string().contains("BeginString"), "{e}");
+  assert!(buf.is_empty());
   // Within the limit, a frame decodes as usual.
   let mut buf = BytesMut::from(&frame("35=0|49=S")[..]);
   let mut d = decoder().with_max_frame_len(64);
@@ -1137,4 +1143,378 @@ fn empty_instances_are_pruned() {
   }
   assert!(!m.body().has(NoPartyIDs));
   assert_eq!(piped(&m), piped(&parse("35=D|11=a|55=S")));
+}
+
+// ---------------------------------------------------------------------------
+// Rejectable and garbled frames (FIX Session Layer §4.5.2, §4.5.4)
+// ---------------------------------------------------------------------------
+
+/// A rejectable error carries what a Reject(35=3) refers to, read from the
+/// header — including fields after the one the parser objected to.
+#[test]
+fn a_rejectable_error_carries_the_header_fields_a_reject_needs() {
+  let e = parse_err(
+    "35=D|49=S|56=T|34=7|43=Y|52=20261002-10:00:00|11=a|453=2|448=A|447=D|452=3|55=X",
+  );
+  assert_eq!(
+    e.reject_reason,
+    Some(reject_reason::INCORRECT_NUM_IN_GROUP_COUNT)
+  );
+  assert_eq!(e.tag, Some(453));
+  assert_eq!(e.msg_seq_num, Some(7));
+  assert_eq!(e.msg_type.as_deref(), Some("D"));
+  assert!(e.poss_dup);
+  assert!(
+    e.wire_display().starts_with("8=FIX.4.4|9="),
+    "{}",
+    e.wire_display()
+  );
+
+  // The error comes before MsgSeqNum: it is still found.
+  let e = parse_err("35=D|49=S|52=|34=9|11=a");
+  assert_eq!(
+    e.reject_reason,
+    Some(reject_reason::TAG_SPECIFIED_WITHOUT_A_VALUE)
+  );
+  assert_eq!(e.msg_seq_num, Some(9));
+  assert!(!e.poss_dup);
+}
+
+/// A frame with a rejectable problem *and* a bad CheckSum or BodyLength is
+/// garbled: a transmission error is ignored and recovered by resend, never
+/// rejected.
+#[test]
+fn a_rejectable_frame_that_fails_its_integrity_checks_is_garbled() {
+  let good = frame("35=D|49=S|56=T|34=7|11=a|453=2|448=A|447=D|452=3|55=X");
+
+  let mut bad_sum = good.clone();
+  let n = bad_sum.len();
+  bad_sum[n - 2] = if bad_sum[n - 2] == b'9' { b'0' } else { b'9' };
+  let e = Message::parse(&dict(), bad_sum).unwrap_err();
+  assert!(e.is_garbled(), "{e}");
+  assert!(!e.wire.is_empty());
+
+  let s = String::from_utf8(good).unwrap();
+  let len_start = s.find("\x019=").unwrap() + 3;
+  let len_end = len_start + s[len_start..].find('\x01').unwrap();
+  let declared: usize = s[len_start..len_end].parse().unwrap();
+  let bad_len = format!("{}{}{}", &s[..len_start], declared - 1, &s[len_end..]);
+  assert!(
+    Message::parse(&dict(), bad_len.into_bytes())
+      .unwrap_err()
+      .is_garbled()
+  );
+}
+
+/// A bad frame is consumed, so the decoder carries on with the next.
+#[test]
+fn the_decoder_consumes_a_bad_frame_and_carries_on() {
+  use babelfix_core::Error;
+  use babelfix_core::codec::FixDecoder;
+
+  let mut d = FixDecoder::with_dictionary(dicts(), None, dict());
+  let mut buf = BytesMut::new();
+  buf.extend_from_slice(&frame("35=D|34=2|11=a|453=2|448=A|447=D|452=3"));
+  buf.extend_from_slice(&frame("35=0|34=3"));
+
+  match d.decode(&mut buf) {
+    Err(Error::Parse(e)) => {
+      assert_eq!(
+        e.reject_reason,
+        Some(reject_reason::INCORRECT_NUM_IN_GROUP_COUNT)
+      );
+      assert_eq!(e.msg_seq_num, Some(2));
+    }
+    other => panic!("expected a parse error, got {other:?}"),
+  }
+  let next = d.decode(&mut buf).unwrap().expect("the next frame");
+  assert_eq!(next.msg_type(), "0");
+  assert!(buf.is_empty());
+}
+
+/// Bytes that are not a frame — the tail of one whose BodyLength was wrong,
+/// say — are skipped up to the next frame start.
+#[test]
+fn the_decoder_resynchronises_on_the_next_frame() {
+  use babelfix_core::Error;
+  use babelfix_core::codec::FixDecoder;
+
+  let mut d = FixDecoder::with_dictionary(dicts(), None, dict());
+  let mut buf = BytesMut::from(&b"55=X\x0110=123\x01"[..]);
+  buf.extend_from_slice(&frame("35=0|34=3"));
+
+  match d.decode(&mut buf) {
+    Err(Error::Parse(e)) => {
+      assert!(e.is_garbled(), "{e}");
+      assert_eq!(&e.wire[..], b"55=X\x0110=123\x01");
+    }
+    other => panic!("expected a garbled frame, got {other:?}"),
+  }
+  assert_eq!(d.decode(&mut buf).unwrap().unwrap().msg_type(), "0");
+
+  // A possible frame start split across reads is kept for the next one.
+  let mut buf = BytesMut::from(&b"junk\x018"[..]);
+  assert!(d.decode(&mut buf).is_err());
+  assert_eq!(&buf[..], b"8");
+  buf.extend_from_slice(&frame("35=0|34=4")[1..]);
+  assert_eq!(d.decode(&mut buf).unwrap().unwrap().msg_type(), "0");
+}
+
+// ---------------------------------------------------------------------------
+// Tolerating group instances that do not start with their delimiter
+// ---------------------------------------------------------------------------
+
+fn tolerant(body: &str) -> Result<Message, ParseError> {
+  let mut options = babelfix_core::message::ParseOptions::default();
+  options.require_group_delimiter_first = false;
+  Message::parse_with(&dict(), frame(body), b'\x01', options)
+}
+
+/// Instances whose fields are shuffled are rejected by default, and recovered
+/// when tolerated: a field the current instance already has begins the next.
+#[test]
+fn group_instances_found_by_repetition_when_tolerated() {
+  let body =
+    "35=D|11=a|453=2|447=D|448=A|452=3|452=4|448=B|447=D|55=S|54=1|40=1";
+  assert_eq!(
+    parse_err(body).reject_reason,
+    Some(reject_reason::REPEATING_GROUP_FIELDS_OUT_OF_ORDER)
+  );
+
+  let msg = tolerant(body).unwrap();
+  let parties = msg.body().group(NoPartyIDs);
+  assert_eq!(parties.len(), 2);
+  let ids: Vec<_> = parties
+    .iter()
+    .map(|p| p.req(PartyID).unwrap().to_string())
+    .collect();
+  assert_eq!(ids, ["A", "B"]);
+  assert_eq!(
+    parties.get(1).unwrap().req(PartyRole).unwrap(),
+    PartyRole::ClearingFirm
+  );
+  assert_eq!(msg.body().req(Symbol).unwrap(), "S");
+
+  // Re-encoding keeps the order the fields arrived in.
+  assert!(
+    piped(&msg).contains("|453=2|447=D|448=A|452=3|452=4|448=B|447=D|55=S|")
+  );
+}
+
+/// A nested group belongs to the instance it follows, and the outer instance
+/// still ends where an outer field repeats.
+#[test]
+fn tolerated_instances_with_a_nested_group() {
+  let msg = tolerant(
+    "35=D|11=a|453=2|447=D|448=A|802=2|523=x|803=1|523=y|803=2|447=D|448=B|55=S|54=1|40=1",
+  )
+  .unwrap();
+  let parties = msg.body().group(NoPartyIDs);
+  assert_eq!(parties.len(), 2);
+  assert_eq!(parties.get(0).unwrap().group(NoPartySubIDs).len(), 2);
+  assert_eq!(parties.get(1).unwrap().req(PartyID).unwrap(), "B");
+}
+
+/// Tolerance does not extend to the count: one instance too many or too few
+/// is still reason 16.
+#[test]
+fn tolerated_instances_are_still_counted() {
+  let e = tolerant("35=D|11=a|453=1|447=D|448=A|447=D|448=B|55=S").unwrap_err();
+  assert_eq!(
+    e.reject_reason,
+    Some(reject_reason::INCORRECT_NUM_IN_GROUP_COUNT)
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Unknown tags inside groups
+// ---------------------------------------------------------------------------
+
+fn keeping_unknown_in_groups(body: &str) -> Result<Message, ParseError> {
+  let mut options = babelfix_core::message::ParseOptions::default();
+  options.unknown_tags_close_groups = false;
+  Message::parse_with(&dict(), frame(body), b'\x01', options)
+}
+
+fn party_raw(msg: &Message, i: usize, tag: u32) -> Option<String> {
+  msg
+    .body()
+    .group(NoPartyIDs)
+    .get(i)
+    .unwrap()
+    .raw(tag)
+    .map(|v| String::from_utf8_lossy(v).into_owned())
+}
+
+/// By default an unknown tag ends the group, so one inside an instance fails
+/// the count.
+#[test]
+fn by_default_an_unknown_tag_inside_an_instance_breaks_the_group() {
+  let e = parse_err("35=D|11=a|453=2|448=A|9001=x|447=D|448=B|55=S");
+  assert_eq!(
+    e.reject_reason,
+    Some(reject_reason::INCORRECT_NUM_IN_GROUP_COUNT)
+  );
+}
+
+/// Rule 1: followed by a field of the same instance, it is in the instance.
+#[test]
+fn an_unknown_tag_followed_by_its_instance_stays_in_it() {
+  let msg =
+    keeping_unknown_in_groups("35=D|11=a|453=2|448=A|9001=x|447=D|448=B|55=S")
+      .unwrap();
+  assert_eq!(msg.body().group(NoPartyIDs).len(), 2);
+  assert_eq!(party_raw(&msg, 0, 9001).as_deref(), Some("x"));
+  assert_eq!(msg.body().raw(9001), None);
+}
+
+/// Rule 1: followed by the next instance's first field, it is in the one
+/// before.
+#[test]
+fn an_unknown_tag_followed_by_the_next_instance_ends_the_one_before() {
+  let msg =
+    keeping_unknown_in_groups("35=D|11=a|453=2|448=A|447=D|9001=x|448=B|55=S")
+      .unwrap();
+  assert_eq!(party_raw(&msg, 0, 9001).as_deref(), Some("x"));
+  assert_eq!(party_raw(&msg, 1, 9001), None);
+}
+
+/// Rule 2: after the last instance, a tag no earlier instance had is the
+/// message's — including after a group of one.
+#[test]
+fn an_unknown_tag_after_the_last_instance_is_the_messages_by_default() {
+  for body in [
+    "35=D|11=a|453=2|448=A|448=B|9001=x|55=S",
+    "35=D|11=a|453=1|448=A|9001=x|55=S",
+  ] {
+    let msg = keeping_unknown_in_groups(body).unwrap();
+    assert_eq!(msg.body().raw(9001), Some(&b"x"[..]), "{body}");
+    let parties = msg.body().group(NoPartyIDs);
+    assert!(parties.iter().all(|p| p.raw(9001).is_none()), "{body}");
+  }
+}
+
+/// Rule 2: a tag an earlier instance had is the last instance's too.
+#[test]
+fn an_unknown_tag_an_earlier_instance_had_stays_in_the_last() {
+  let body = "35=D|11=a|453=2|448=A|9001=x|448=B|9001=y|55=S";
+  let msg = keeping_unknown_in_groups(body).unwrap();
+  assert_eq!(party_raw(&msg, 1, 9001).as_deref(), Some("y"));
+  assert_eq!(msg.body().raw(9001), None);
+  // Wherever it lands, the message re-encodes as it arrived.
+  assert!(piped(&msg).contains("|453=2|448=A|9001=x|448=B|9001=y|55=S|"));
+}
+
+/// A run of unknown tags is placed together: the leading ones an earlier
+/// instance had stay; the rest follow the group.
+#[test]
+fn a_run_of_unknown_tags_splits_where_the_group_stops_knowing_them() {
+  let msg = keeping_unknown_in_groups(
+    "35=D|11=a|453=2|448=A|9001=a|448=B|9001=b|9002=c|55=S",
+  )
+  .unwrap();
+  assert_eq!(party_raw(&msg, 1, 9001).as_deref(), Some("b"));
+  assert_eq!(party_raw(&msg, 1, 9002), None);
+  assert_eq!(msg.body().raw(9002), Some(&b"c"[..]));
+}
+
+/// In nested groups the rules apply at each level: a tag after a nested
+/// group's last instance stays there if an earlier nested instance had it,
+/// and otherwise belongs to the enclosing instance the next field continues.
+#[test]
+fn unknown_tags_in_nested_groups() {
+  let msg = keeping_unknown_in_groups(
+    "35=D|11=a|453=2|448=A|802=2|523=x|9001=p|523=y|9001=q|448=B|55=S",
+  )
+  .unwrap();
+  let parties = msg.body().group(NoPartyIDs);
+  let subs = parties.get(0).unwrap().group(NoPartySubIDs);
+  assert_eq!(subs.get(0).unwrap().raw(9001), Some(&b"p"[..]));
+  assert_eq!(subs.get(1).unwrap().raw(9001), Some(&b"q"[..]));
+
+  let msg = keeping_unknown_in_groups(
+    "35=D|11=a|453=2|448=A|802=2|523=x|523=y|9001=q|448=B|55=S",
+  )
+  .unwrap();
+  let parties = msg.body().group(NoPartyIDs);
+  let subs = parties.get(0).unwrap().group(NoPartySubIDs);
+  assert!(subs.iter().all(|s| s.raw(9001).is_none()));
+  assert_eq!(parties.get(0).unwrap().raw(9001), Some(&b"q"[..]));
+  assert_eq!(parties.len(), 2);
+}
+
+/// Before a group's first instance there is no instance to hold it: the tag
+/// still ends the group.
+#[test]
+fn an_unknown_tag_before_the_first_instance_still_ends_the_group() {
+  let e =
+    keeping_unknown_in_groups("35=D|11=a|453=1|9001=x|448=A|55=S").unwrap_err();
+  assert_eq!(
+    e.reject_reason,
+    Some(reject_reason::INCORRECT_NUM_IN_GROUP_COUNT)
+  );
+}
+
+/// Both tolerances together: shuffled instances with a custom tag in each.
+#[test]
+fn unknown_tags_in_shuffled_instances() {
+  let mut options = babelfix_core::message::ParseOptions::default();
+  options.unknown_tags_close_groups = false;
+  options.require_group_delimiter_first = false;
+  let msg = Message::parse_with(
+    &dict(),
+    frame("35=D|11=a|453=2|447=D|9001=x|448=A|447=D|448=B|9001=y|55=S"),
+    b'\x01',
+    options,
+  )
+  .unwrap();
+  assert_eq!(party_raw(&msg, 0, 9001).as_deref(), Some("x"));
+  assert_eq!(party_raw(&msg, 1, 9001).as_deref(), Some("y"));
+  assert_eq!(party_raw(&msg, 1, tags::PartyID).as_deref(), Some("B"));
+}
+
+// ---------------------------------------------------------------------------
+// Dictionary aliases
+// ---------------------------------------------------------------------------
+
+/// FIX 5.0 SP2 is FIX.Latest's tables under another name and ApplVerID: no
+/// Orchestra file of its own, and nothing compiled twice.
+#[test]
+fn fix50sp2_is_an_alias_of_fix_latest() {
+  let dicts = dicts();
+  let latest = dicts.get("FIX.Latest").unwrap();
+  let sp2 = dicts.get("FIX.5.0SP2").unwrap();
+
+  assert_eq!(sp2.name(), "FIX.5.0SP2");
+  assert!(sp2.is_alias() && !latest.is_alias());
+  assert_eq!(sp2.appl_ver_id(), Some("9"));
+  assert_eq!(latest.appl_ver_id(), Some("10"));
+  assert_eq!(dicts.get("FIX.4.4").unwrap().appl_ver_id(), Some("6"));
+  assert_eq!(sp2.begin_string(), "FIXT.1.1");
+  assert!(Arc::ptr_eq(sp2.version(), latest.version()));
+
+  // The wire's BeginString finds the dictionary itself, never an alias.
+  assert_eq!(
+    dicts.for_begin_string(b"FIXT.1.1").unwrap().name(),
+    "FIX.Latest"
+  );
+
+  // And it parses what FIX.Latest parses.
+  let msg =
+    Message::parse_fragment(sp2, b"35=D|11=a|453=1|448=A|55=S", b'|').unwrap();
+  assert_eq!(msg.body().group(NoPartyIDs).len(), 1);
+  assert_eq!(msg.dict().name(), "FIX.5.0SP2");
+}
+
+/// An alias of your own joins the set by name.
+#[test]
+fn aliases_of_your_own() {
+  let mut dicts = (*dicts()).clone();
+  let fix50 = dicts.get("FIX.Latest").unwrap().alias("FIX.5.0", "7");
+  dicts.insert(fix50);
+  assert_eq!(dicts.get("FIX.5.0").unwrap().appl_ver_id(), Some("7"));
+  assert_eq!(
+    dicts.for_begin_string(b"FIXT.1.1").unwrap().name(),
+    "FIX.Latest"
+  );
 }

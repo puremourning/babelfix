@@ -81,12 +81,25 @@ pub(crate) struct MessageDef {
 }
 
 /// The parsing and building view of one FIX version. See the module docs.
+///
+/// A dictionary can also stand for an application version its tables cover
+/// without being compiled from it: see [`alias`](Self::alias).
 #[derive(Debug)]
 pub struct Dictionary {
+  tables: Arc<Tables>,
+  /// What [`Dictionaries`] finds it by.
+  name: String,
+  /// The `ApplVerID(1128)` code of the application version it stands for.
+  appl_ver_id: Option<String>,
+}
+
+/// What a dictionary compiles to: shared by a dictionary and its aliases.
+#[derive(Debug)]
+struct Tables {
   version: Arc<FixVersion>,
   fields: TagMap<FieldInfo>,
-  pub(crate) groups: Vec<GroupDef>,
-  pub(crate) messages: Vec<MessageDef>,
+  groups: Vec<GroupDef>,
+  messages: Vec<MessageDef>,
   messages_by_type: HashMap<Box<[u8]>, MsgIdx>,
   /// Groups in the StandardHeader (NoHops).
   header_groups: TagMap<GroupIdx>,
@@ -99,29 +112,89 @@ pub struct Dictionary {
 impl Dictionary {
   /// Compile the tables for `version`.
   pub fn new(version: Arc<FixVersion>) -> Arc<Dictionary> {
-    Arc::new(Builder::new(&version).build(version.clone()))
+    let tables = Builder::new(&version).build(version.clone());
+    Arc::new(Dictionary {
+      name: version.name.clone(),
+      appl_ver_id: appl_ver_id_of(&version.version).map(str::to_owned),
+      tables: Arc::new(tables),
+    })
+  }
+
+  /// This dictionary under another name, standing for another application
+  /// version: the same tables, shared rather than compiled again, with
+  /// `appl_ver_id` as its `ApplVerID(1128)` code.
+  ///
+  /// FIX.Latest covers the earlier FIX 5.0 versions — elements are
+  /// deprecated, never removed — so a session with a FIX 5.0 SP2
+  /// counterparty uses FIX.Latest's tables, and says it speaks SP2:
+  ///
+  /// ```
+  /// # use babelfix_core::message::Dictionaries;
+  /// let dicts = Dictionaries::standard().unwrap();
+  /// let latest = dicts.get("FIX.Latest").unwrap();
+  /// let fix50 = latest.alias("FIX.5.0", "7");
+  /// assert_eq!(fix50.appl_ver_id(), Some("7"));
+  /// assert_eq!(fix50.version().name, "FIX.Latest");
+  /// ```
+  ///
+  /// [`Dictionaries::standard`] already has `FIX.5.0SP2`.
+  pub fn alias(
+    &self,
+    name: impl Into<String>,
+    appl_ver_id: impl Into<String>,
+  ) -> Arc<Dictionary> {
+    Arc::new(Dictionary {
+      tables: self.tables.clone(),
+      name: name.into(),
+      appl_ver_id: Some(appl_ver_id.into()),
+    })
+  }
+
+  /// The name [`Dictionaries`] finds it by: the Orchestra version's name, or
+  /// an alias's.
+  pub fn name(&self) -> &str {
+    &self.name
+  }
+
+  /// Whether this is an [`alias`](Self::alias) of a dictionary compiled from
+  /// another version.
+  pub fn is_alias(&self) -> bool {
+    self.name != self.tables.version.name
+  }
+
+  /// The `ApplVerID(1128)` code of the application version this dictionary
+  /// stands for: `9` for FIX 5.0 SP2, `10` for FIX.Latest. It is what a FIXT
+  /// session sends as its Logon's `DefaultApplVerID(1137)`. `None` for a
+  /// version with no code.
+  pub fn appl_ver_id(&self) -> Option<&str> {
+    self.appl_ver_id.as_deref()
   }
 
   /// The full Orchestra model this dictionary was compiled from.
   pub fn version(&self) -> &Arc<FixVersion> {
-    &self.version
+    &self.tables.version
   }
 
   /// `BeginString(8)` for messages of this version: `FIX.4.4`, `FIXT.1.1`, ...
   pub fn begin_string(&self) -> &str {
-    &self.version.begin_string
+    &self.tables.version.begin_string
   }
 
   /// The field's name, if the dictionary defines it.
   pub fn field_name(&self, tag: u32) -> Option<&str> {
-    self.version.fields.get(&tag).map(|f| f.name.as_str())
+    self
+      .tables
+      .version
+      .fields
+      .get(&tag)
+      .map(|f| f.name.as_str())
   }
 
   /// The name of `value` in the field's codeset, if it has one: `Buy` for
   /// `54=1`.
   pub fn codeset_name(&self, tag: u32, value: &[u8]) -> Option<&str> {
-    let field = self.version.fields.get(&tag)?;
-    let codes = self.version.codesets.get(&field.field_type)?;
+    let field = self.tables.version.fields.get(&tag)?;
+    let codes = self.tables.version.codesets.get(&field.field_type)?;
     codes
       .iter()
       .find(|c| c.value.as_bytes() == value)
@@ -132,27 +205,36 @@ impl Dictionary {
   pub fn message_name(&self, msg_type: &[u8]) -> Option<&str> {
     self
       .message(msg_type)
-      .map(|m| self.messages[m as usize].name.as_str())
+      .map(|m| self.tables.messages[m as usize].name.as_str())
+  }
+
+  /// Whether the dictionary defines `tag` at all.
+  pub(crate) fn is_known(&self, tag: u32) -> bool {
+    self.tables.fields.contains_key(&tag)
   }
 
   pub(crate) fn kind(&self, tag: u32) -> FieldKind {
-    self.fields.get(&tag).map_or(FieldKind::Plain, |f| f.kind)
+    self
+      .tables
+      .fields
+      .get(&tag)
+      .map_or(FieldKind::Plain, |f| f.kind)
   }
 
   pub(crate) fn is_header(&self, tag: u32) -> bool {
-    self.fields.get(&tag).is_some_and(|f| f.header)
+    self.tables.fields.get(&tag).is_some_and(|f| f.header)
   }
 
   pub(crate) fn is_trailer(&self, tag: u32) -> bool {
-    self.fields.get(&tag).is_some_and(|f| f.trailer)
+    self.tables.fields.get(&tag).is_some_and(|f| f.trailer)
   }
 
   pub(crate) fn message(&self, msg_type: &[u8]) -> Option<MsgIdx> {
-    self.messages_by_type.get(msg_type).copied()
+    self.tables.messages_by_type.get(msg_type).copied()
   }
 
   pub(crate) fn group(&self, idx: GroupIdx) -> &GroupDef {
-    &self.groups[idx as usize]
+    &self.tables.groups[idx as usize]
   }
 
   /// The group `tag` opens at the top level of a message, if it is a NumInGroup
@@ -164,11 +246,11 @@ impl Dictionary {
     tag: u32,
   ) -> Option<GroupIdx> {
     if header {
-      return self.header_groups.get(&tag).copied();
+      return self.tables.header_groups.get(&tag).copied();
     }
     msg
-      .and_then(|m| self.messages[m as usize].groups.get(&tag).copied())
-      .or_else(|| self.global_groups.get(&tag).copied())
+      .and_then(|m| self.tables.messages[m as usize].groups.get(&tag).copied())
+      .or_else(|| self.tables.global_groups.get(&tag).copied())
   }
 
   /// The group `tag` opens inside an instance of `parent`, if it is a nested
@@ -192,10 +274,14 @@ impl Dictionary {
 /// `get("FIX.Latest")` and `for_begin_string(b"FIXT.1.1")` find the same
 /// dictionary, and `get("FIXT.1.1")` finds nothing.
 ///
+/// It also has `FIX.5.0SP2`, an [alias](Dictionary::alias) of FIX.Latest for
+/// counterparties that expect `DefaultApplVerID(1137)=9`. Upstream publishes
+/// no Orchestra file for FIX 5.0 SP2: FIX.Latest succeeded it, and covers it.
+///
 /// To use Orchestra files of your own, load them with
 /// [`repository::load_orchestration`](crate::repository::load_orchestration)
 /// and compile with [`new`](Self::new).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Dictionaries {
   by_name: std::collections::BTreeMap<String, Arc<Dictionary>>,
 }
@@ -212,9 +298,21 @@ impl Dictionaries {
     })
   }
 
-  /// The dictionaries for the FIX versions babelfix embeds.
+  /// The dictionaries for the FIX versions babelfix embeds, and `FIX.5.0SP2`.
   pub fn standard() -> crate::Result<Arc<Dictionaries>> {
-    Ok(Self::new(&crate::repository::orchestrate()?))
+    let mut dicts =
+      Arc::unwrap_or_clone(Self::new(&crate::repository::orchestrate()?));
+    if let Some(latest) = dicts.get("FIX.Latest") {
+      let sp2 = latest.alias("FIX.5.0SP2", appl_ver_id::FIX50SP2);
+      dicts.insert(sp2);
+    }
+    Ok(Arc::new(dicts))
+  }
+
+  /// Add `dict`, under its [`name`](Dictionary::name), replacing any of that
+  /// name: for an [alias](Dictionary::alias) of your own.
+  pub fn insert(&mut self, dict: Arc<Dictionary>) {
+    self.by_name.insert(dict.name().to_owned(), dict);
   }
 
   /// By version name: `FIX.4.4`, `FIX.Latest`.
@@ -222,7 +320,8 @@ impl Dictionaries {
     self.by_name.get(version)
   }
 
-  /// The dictionary for messages with this `BeginString(8)`.
+  /// The dictionary for messages with this `BeginString(8)`: never an alias,
+  /// so `FIXT.1.1` finds FIX.Latest.
   pub fn for_begin_string(
     &self,
     begin_string: &[u8],
@@ -230,13 +329,38 @@ impl Dictionaries {
     self
       .by_name
       .values()
-      .find(|d| d.begin_string().as_bytes() == begin_string)
+      .find(|d| !d.is_alias() && d.begin_string().as_bytes() == begin_string)
   }
 
   /// Every dictionary, in version name order.
   pub fn iter(&self) -> impl Iterator<Item = &Arc<Dictionary>> {
     self.by_name.values()
   }
+}
+
+/// `ApplVerID(1128)` codes (`ApplVerIDCodeSet`).
+pub mod appl_ver_id {
+  pub const FIX42: &str = "4";
+  pub const FIX44: &str = "6";
+  pub const FIX50: &str = "7";
+  pub const FIX50SP1: &str = "8";
+  pub const FIX50SP2: &str = "9";
+  pub const FIX_LATEST: &str = "10";
+}
+
+/// The `ApplVerID(1128)` code for an Orchestra version string: `FIX.4.4`,
+/// `FIX.Latest_EP299`, ...
+fn appl_ver_id_of(version: &str) -> Option<&'static str> {
+  use appl_ver_id::*;
+  Some(match version {
+    "FIX.4.2" => FIX42,
+    "FIX.4.4" => FIX44,
+    "FIX.5.0" => FIX50,
+    "FIX.5.0SP1" => FIX50SP1,
+    "FIX.5.0SP2" => FIX50SP2,
+    v if v.starts_with("FIX.Latest") => FIX_LATEST,
+    _ => return None,
+  })
 }
 
 /// Compiles a [`FixVersion`] into a [`Dictionary`]. Groups are interned by their
@@ -256,7 +380,7 @@ impl<'v> Builder<'v> {
     }
   }
 
-  fn build(mut self, version: Arc<FixVersion>) -> Dictionary {
+  fn build(mut self, version: Arc<FixVersion>) -> Tables {
     let fix = self.fix;
 
     let mut fields = TagMap::default();
@@ -339,7 +463,7 @@ impl<'v> Builder<'v> {
       .filter_map(|(tag, g)| Some((tag, g?)))
       .collect();
 
-    Dictionary {
+    Tables {
       version,
       fields,
       groups: self.groups,
@@ -476,7 +600,7 @@ mod tests {
     let multileg = d.message(b"AB");
     let legs = d.top_level_group(multileg, false, 555).unwrap();
     assert!(d.group(legs).members.contains_key(&600));
-    assert!(!d.global_groups.contains_key(&555));
+    assert!(!d.tables.global_groups.contains_key(&555));
   }
 
   #[test]

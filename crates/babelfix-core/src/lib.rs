@@ -59,6 +59,20 @@ pub enum Error {
   #[error("Invalid message: {0}")]
   InvalidMessage(std::borrow::Cow<'static, str>),
 
+  /// A message could not be parsed. Unlike [`InvalidMessage`](Self::InvalidMessage)
+  /// this keeps the parser's diagnosis: whether the message is garbled or
+  /// should be rejected, with what `SessionRejectReason(373)`, and the header
+  /// fields a `Reject(35=3)` refers to.
+  ///
+  /// From [`FixDecoder::decode`](codec::FixDecoder::decode) it means the bad
+  /// frame has been consumed, and decoding can go on with the next.
+  #[error("Invalid message: {0}")]
+  Parse(Box<message::ParseError>),
+
+  /// A field could not be read or written.
+  #[error("Invalid message: {0}")]
+  Field(message::FieldError),
+
   /// A well-formed message violated a FIX session/protocol rule
   /// (e.g. an unexpected message type or a bad sequence number).
   #[error("Protocol violation: {0}")]

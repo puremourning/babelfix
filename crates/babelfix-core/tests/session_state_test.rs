@@ -19,10 +19,10 @@ use babelfix_schema::fields::{
   ClOrdID, MsgSeqNum, OrigSendingTime, SenderCompID, SendingTime, TargetCompID,
 };
 use babelfix_schema::tags;
-use fix::message::{Dictionaries, Dictionary, Message};
+use fix::message::{Dictionaries, Dictionary, Message, ParseError};
 use fix::session::{
-  Command, Event, Progress, SessionConfig, SessionIdentifier, SessionOutput,
-  SessionState, Unstamped,
+  Command, Event, Policy, Progress, SessionConfig, SessionIdentifier,
+  SessionOutput, SessionState, Unstamped,
 };
 
 static DICTS: LazyLock<Arc<Dictionaries>> =
@@ -42,6 +42,7 @@ enum Seen {
   LoggedOn,
   RecoveryCompleted,
   RawMessageReceived,
+  InvalidMessageReceived { garbled: bool },
   RawMessageSent(String),
   MessageReceived { seq_num: u64, msg_type: String },
   InboundAdvanced(u64),
@@ -55,6 +56,10 @@ enum Seen {
 struct Recorder {
   /// `(msg_type, MsgSeqNum)` for everything transmitted, in order.
   sent: Vec<(String, u64)>,
+  /// Every Reject transmitted, `|`-delimited.
+  rejects: Vec<String>,
+  /// Every Logout transmitted, `|`-delimited.
+  logouts: Vec<String>,
   /// Raw `SendingTime`/`OrigSendingTime` of everything transmitted.
   sent_times: Vec<(String, String)>,
   events: Vec<Seen>,
@@ -99,6 +104,9 @@ impl SessionOutput for Recorder {
       Event::LoggedOn => Seen::LoggedOn,
       Event::RecoveryCompleted => Seen::RecoveryCompleted,
       Event::RawMessageReceived(..) => Seen::RawMessageReceived,
+      Event::InvalidMessageReceived(e) => Seen::InvalidMessageReceived {
+        garbled: e.is_garbled(),
+      },
       Event::RawMessageSent(msg) => {
         // Record the message as it goes on the wire, so the tests can check
         // the SendingTime the output stamped.
@@ -106,6 +114,11 @@ impl SessionOutput for Recorder {
           msg.msg_type().to_string(),
           msg.header().req(MsgSeqNum).unwrap(),
         ));
+        match msg.msg_type() {
+          "3" => self.rejects.push(msg.to_string()),
+          "5" => self.logouts.push(msg.to_string()),
+          _ => {}
+        }
         let sending_time = text(msg.header().raw(tags::SendingTime));
         self.sent_times.push((
           sending_time.clone(),
@@ -215,6 +228,14 @@ impl Harness {
 
   fn message(&mut self, msg: Message, at: Instant) -> Progress {
     let progress = self.state.on_message(msg, at, &mut self.out).unwrap();
+    self.then_pump(progress, at)
+  }
+
+  fn invalid(&mut self, error: &ParseError, at: Instant) -> Progress {
+    let progress = self
+      .state
+      .on_invalid_message(error, at, &mut self.out)
+      .unwrap();
     self.then_pump(progress, at)
   }
 
@@ -839,4 +860,320 @@ fn sends_during_a_replay_wait_for_it_to_finish() {
     sent,
     vec![("4".into(), 2), ("D".into(), 7), ("1".into(), 8)],
   );
+}
+
+// ---------------------------------------------------------------------------
+// Invalid inbound messages: Reject, ignore or Logout, never a dropped session
+// ---------------------------------------------------------------------------
+
+/// A complete SOH frame of `body` (`|`-delimited, from 35 on) from the peer,
+/// with correct BodyLength and CheckSum, that fails to parse.
+fn bad_frame(body: &str) -> ParseError {
+  let body = format!("{}\x01", body.replace('|', "\x01"));
+  let mut msg = format!("8=FIX.4.4\x019={}\x01{body}", body.len()).into_bytes();
+  let sum: u32 = msg.iter().map(|&b| b as u32).sum();
+  msg.extend_from_slice(format!("10={:03}\x01", sum % 256).as_bytes());
+  Message::parse(&fix44(), msg).unwrap_err()
+}
+
+const PEER: &str = "49=PEER|56=US|52=20231114-22:13:20";
+
+/// Issue #7: an incorrect NumInGroup is answered with a Reject that names the
+/// message and the group, and the session carries on with the next message
+/// (FIX Session Layer §4.5.4).
+#[test]
+fn an_incorrect_num_in_group_is_rejected_and_the_session_continues() {
+  let (mut h, start) = established();
+
+  let error = bad_frame(&format!(
+    "35=D|34=2|{PEER}|11=a|453=2|448=A|447=D|452=3|55=X"
+  ));
+  assert_eq!(h.invalid(&error, start), Progress::Continue);
+
+  assert_eq!(h.out.sent_types(), vec!["3"]);
+  let reject = &h.out.rejects[0];
+  assert!(
+    reject.contains("|45=2|371=453|372=D|373=16|58="),
+    "unexpected Reject: {reject}"
+  );
+  // Rejected messages are counted.
+  assert_eq!(h.state.next_in_seq_num(), 3);
+  assert!(h.out.events.contains(&Seen::InboundAdvanced(3)));
+  assert!(
+    h.out
+      .events
+      .contains(&Seen::InvalidMessageReceived { garbled: false })
+  );
+
+  let _ = h.message(inbound("D", 3), start);
+  assert!(h.out.events.contains(&Seen::MessageReceived {
+    seq_num: 3,
+    msg_type: "D".into()
+  }));
+}
+
+/// A garbled message is ignored and does not consume its sequence number: the
+/// next one reveals the gap (§4.5.2).
+#[test]
+fn a_garbled_message_is_ignored_without_consuming_its_seq_num() {
+  let (mut h, start) = established();
+
+  // A BodyLength that does not match the body.
+  let error = Message::parse(
+    &fix44(),
+    &b"8=FIX.4.4\x019=99\x0135=D\x0134=2\x0111=a\x0110=000\x01"[..],
+  )
+  .unwrap_err();
+  assert!(error.is_garbled(), "{error}");
+  assert_eq!(h.invalid(&error, start), Progress::Continue);
+  assert!(h.out.sent.is_empty());
+  assert_eq!(h.state.next_in_seq_num(), 2);
+
+  let _ = h.message(inbound("D", 3), start);
+  assert_eq!(h.out.sent_types(), vec!["2"], "expected a ResendRequest");
+}
+
+/// A rejectable message beyond the expected number is a gap like any other:
+/// recover first, and reject it when it is resent in sequence.
+#[test]
+fn a_rejectable_message_inside_a_gap_is_recovered_not_rejected() {
+  let (mut h, start) = established();
+
+  let error = bad_frame(&format!("35=D|34=5|{PEER}|11=a|453=2|448=A"));
+  let _ = h.invalid(&error, start);
+  assert_eq!(h.out.sent_types(), vec!["2"]);
+  assert_eq!(h.state.next_in_seq_num(), 2);
+}
+
+/// A rejectable message with no MsgSeqNum ends the session (§4.5.3).
+#[test]
+fn a_rejectable_message_without_a_seq_num_logs_out() {
+  let (mut h, start) = established();
+
+  let error = bad_frame(&format!("35=D|{PEER}|11=a|453=2|448=A"));
+  assert_eq!(error.msg_seq_num, None);
+  assert_eq!(h.invalid(&error, start), Progress::Close);
+  assert_eq!(h.out.sent_types(), vec!["5"]);
+  assert!(
+    h.out.logouts[0].contains("MsgSeqNum(34)"),
+    "{}",
+    h.out.logouts[0]
+  );
+}
+
+/// So does a parsed message with no MsgSeqNum, which used to drop the
+/// connection without a word.
+#[test]
+fn a_parsed_message_without_a_seq_num_logs_out() {
+  let (mut h, start) = established();
+
+  let mut msg = Message::new(&fix44(), "D");
+  msg
+    .header_mut()
+    .set(SenderCompID, "PEER")
+    .set(TargetCompID, "US");
+  let msg = Message::parse(&fix44(), msg.to_bytes()).unwrap();
+  assert_eq!(h.message(msg, start), Progress::Close);
+  assert_eq!(h.out.sent_types(), vec!["5"]);
+}
+
+/// A session message missing a field the session needs is rejected, not
+/// fatal.
+#[test]
+fn a_test_request_without_a_test_req_id_is_rejected() {
+  let (mut h, start) = established();
+
+  assert_eq!(h.message(inbound("1", 2), start), Progress::Continue);
+  assert_eq!(h.out.sent_types(), vec!["3"]);
+  assert!(
+    h.out.rejects[0].contains("|45=2|371=112|372=1|373=1|"),
+    "{}",
+    h.out.rejects[0]
+  );
+  assert_eq!(h.state.next_in_seq_num(), 3);
+}
+
+#[test]
+fn a_resend_request_with_an_impossible_range_is_rejected() {
+  let (mut h, start) = established();
+
+  let rr =
+    inbound_with("2", 2, &[(tags::BeginSeqNo, "0"), (tags::EndSeqNo, "0")]);
+  assert_eq!(h.message(rr, start), Progress::Continue);
+  assert!(
+    h.out.rejects[0].contains("|371=7|372=2|373=5|"),
+    "{}",
+    h.out.rejects[0]
+  );
+
+  let rr =
+    inbound_with("2", 3, &[(tags::BeginSeqNo, "5"), (tags::EndSeqNo, "4")]);
+  assert_eq!(h.message(rr, start), Progress::Continue);
+  assert!(
+    h.out.rejects[1].contains("|371=16|372=2|373=5|"),
+    "{}",
+    h.out.rejects[1]
+  );
+  assert_eq!(h.state.next_in_seq_num(), 4);
+}
+
+/// A message already received, resent with PossDupFlag=Y, is ignored rather
+/// than ending the session (§4.8.7).
+#[test]
+fn a_possible_duplicate_below_the_expected_seq_num_is_ignored() {
+  let (mut h, start) = established();
+
+  let mut dup = Message::new(&fix44(), "D");
+  dup
+    .header_mut()
+    .set(MsgSeqNum, 1u64)
+    .set(SenderCompID, "PEER")
+    .set(TargetCompID, "US")
+    .set_raw(tags::PossDupFlag, b"Y")
+    .set_raw(tags::SendingTime, b"20231114-22:13:20")
+    .set_raw(tags::OrigSendingTime, b"20231114-22:13:20");
+  let dup = Message::parse(&fix44(), dup.to_bytes()).unwrap();
+  assert_eq!(h.message(dup, start), Progress::Continue);
+  assert!(h.out.sent.is_empty());
+  assert_eq!(h.state.next_in_seq_num(), 2);
+}
+
+/// A gap fill that does not move the sequence forward is rejected, and counted.
+#[test]
+fn a_gap_fill_that_does_not_advance_is_rejected() {
+  let (mut h, start) = established();
+
+  let gap_fill =
+    inbound_with("4", 2, &[(tags::GapFillFlag, "Y"), (tags::NewSeqNo, "2")]);
+  assert_eq!(h.message(gap_fill, start), Progress::Continue);
+  assert!(
+    h.out.rejects[0].contains("|45=2|371=36|372=4|373=5|"),
+    "{}",
+    h.out.rejects[0]
+  );
+  assert_eq!(h.state.next_in_seq_num(), 3);
+}
+
+/// SequenceReset-Reset is not supported; the session says so with a Logout
+/// rather than dropping the connection.
+#[test]
+fn a_sequence_reset_reset_logs_out() {
+  let (mut h, start) = established();
+
+  let reset = inbound_with("4", 2, &[(tags::NewSeqNo, "10")]);
+  assert_eq!(h.message(reset, start), Progress::Close);
+  assert_eq!(h.out.sent_types(), vec!["5"]);
+}
+
+/// Established under `policy`.
+fn established_with(policy: Policy) -> (Harness, Instant) {
+  let start = Instant::now();
+  let mut h = Harness::new(start);
+  let mut config = h.state.config().clone();
+  config.policy = policy;
+  h.state = SessionState::new(h.state.session_id().clone(), config, 1, start);
+  h.logon(start);
+  h.out.take_sent();
+  h.out.events.clear();
+  (h, start)
+}
+
+/// The default is tolerant: a MsgType the dictionary does not define reaches
+/// the application.
+#[test]
+fn the_default_policy_delivers_an_unknown_msg_type() {
+  let (mut h, start) = established();
+
+  let _ = h.message(inbound("ZZ", 2), start);
+  assert!(h.out.sent.is_empty());
+  assert!(h.out.events.contains(&Seen::MessageReceived {
+    seq_num: 2,
+    msg_type: "ZZ".into()
+  }));
+}
+
+/// Strictly, it is rejected (§4.5.4).
+#[test]
+fn strict_conformance_rejects_an_unknown_msg_type() {
+  let (mut h, start) = established_with(Policy::STRICT_CONFORMANCE);
+
+  assert_eq!(h.message(inbound("ZZ", 2), start), Progress::Continue);
+  assert!(
+    h.out.rejects[0].contains("|45=2|371=35|372=ZZ|373=11|"),
+    "{}",
+    h.out.rejects[0]
+  );
+  assert_eq!(h.state.next_in_seq_num(), 3);
+}
+
+/// A duplicated tag is accepted by default, and rejected under strict
+/// conformance (TagValue §4.3.2, reason 13).
+#[test]
+fn strict_conformance_rejects_a_duplicate_tag() {
+  let duplicated =
+    || inbound_with("D", 2, &[(tags::ClOrdID, "a"), (tags::Symbol, "X")]);
+  // Message editing will not duplicate a tag, so splice one into the wire.
+  let dup = || {
+    let wire = String::from_utf8(duplicated().to_bytes().to_vec()).unwrap();
+    let body = wire.replace("\x0155=X\x01", "\x0155=X\x0155=Y\x01");
+    let start = body.find("\x0135=").unwrap() + 1;
+    let end = body.find("\x0110=").unwrap() + 1;
+    let inner = &body[start..end];
+    let mut msg =
+      format!("8=FIX.4.4\x019={}\x01{inner}", inner.len()).into_bytes();
+    let sum: u32 = msg.iter().map(|&b| b as u32).sum();
+    msg.extend_from_slice(format!("10={:03}\x01", sum % 256).as_bytes());
+    Message::parse(&fix44(), msg).unwrap()
+  };
+
+  let (mut h, start) = established();
+  let _ = h.message(dup(), start);
+  assert!(h.out.rejects.is_empty());
+  assert_eq!(
+    h.out
+      .events
+      .iter()
+      .filter(|e| matches!(e, Seen::MessageReceived { .. }))
+      .count(),
+    1
+  );
+
+  let (mut h, start) = established_with(Policy::STRICT_CONFORMANCE);
+  let _ = h.message(dup(), start);
+  assert!(
+    h.out.rejects[0].contains("|45=2|371=55|372=D|373=13|"),
+    "{}",
+    h.out.rejects[0]
+  );
+  assert_eq!(h.state.next_in_seq_num(), 3);
+}
+
+/// A second ResendRequest while one is being answered waits its turn, rather
+/// than ending the session (TC 20).
+#[test]
+fn a_resend_request_during_a_replay_is_answered_after_it() {
+  let (mut h, start) = replaying();
+  h.out.events.clear();
+
+  let rr =
+    inbound_with("2", 3, &[(tags::BeginSeqNo, "1"), (tags::EndSeqNo, "2")]);
+  assert_eq!(h.message(rr, start), Progress::Continue);
+  assert!(h.out.rejects.is_empty());
+  assert!(
+    !h.out
+      .events
+      .iter()
+      .any(|e| matches!(e, Seen::ResendRequest { .. }))
+  );
+
+  let _ = h.command(Command::ReplayComplete, start);
+  assert!(
+    h.out.events.contains(&Seen::ResendRequest {
+      begin_seq_no: 1,
+      end_seq_no: 2
+    }),
+    "{:?}",
+    h.out.events
+  );
+  assert!(h.state.replay_in_progress());
 }
