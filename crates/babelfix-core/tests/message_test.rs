@@ -1472,3 +1472,49 @@ fn unknown_tags_in_shuffled_instances() {
   assert_eq!(party_raw(&msg, 1, 9001).as_deref(), Some("y"));
   assert_eq!(party_raw(&msg, 1, tags::PartyID).as_deref(), Some("B"));
 }
+
+// ---------------------------------------------------------------------------
+// Dictionary aliases
+// ---------------------------------------------------------------------------
+
+/// FIX 5.0 SP2 is FIX.Latest's tables under another name and ApplVerID: no
+/// Orchestra file of its own, and nothing compiled twice.
+#[test]
+fn fix50sp2_is_an_alias_of_fix_latest() {
+  let dicts = dicts();
+  let latest = dicts.get("FIX.Latest").unwrap();
+  let sp2 = dicts.get("FIX.5.0SP2").unwrap();
+
+  assert_eq!(sp2.name(), "FIX.5.0SP2");
+  assert!(sp2.is_alias() && !latest.is_alias());
+  assert_eq!(sp2.appl_ver_id(), Some("9"));
+  assert_eq!(latest.appl_ver_id(), Some("10"));
+  assert_eq!(dicts.get("FIX.4.4").unwrap().appl_ver_id(), Some("6"));
+  assert_eq!(sp2.begin_string(), "FIXT.1.1");
+  assert!(Arc::ptr_eq(sp2.version(), latest.version()));
+
+  // The wire's BeginString finds the dictionary itself, never an alias.
+  assert_eq!(
+    dicts.for_begin_string(b"FIXT.1.1").unwrap().name(),
+    "FIX.Latest"
+  );
+
+  // And it parses what FIX.Latest parses.
+  let msg =
+    Message::parse_fragment(sp2, b"35=D|11=a|453=1|448=A|55=S", b'|').unwrap();
+  assert_eq!(msg.body().group(NoPartyIDs).len(), 1);
+  assert_eq!(msg.dict().name(), "FIX.5.0SP2");
+}
+
+/// An alias of your own joins the set by name.
+#[test]
+fn aliases_of_your_own() {
+  let mut dicts = (*dicts()).clone();
+  let fix50 = dicts.get("FIX.Latest").unwrap().alias("FIX.5.0", "7");
+  dicts.insert(fix50);
+  assert_eq!(dicts.get("FIX.5.0").unwrap().appl_ver_id(), Some("7"));
+  assert_eq!(
+    dicts.for_begin_string(b"FIXT.1.1").unwrap().name(),
+    "FIX.Latest"
+  );
+}

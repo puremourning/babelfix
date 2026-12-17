@@ -138,6 +138,16 @@ impl Plumbing {
   /// Carry everything into the session, including bytes that arrived alongside
   /// the Logon. Delivering those is [`EstablishedDriver::start`]'s job.
   fn into_session(mut self, state: SessionState) -> Box<SessionDriver> {
+    // An acceptor decoded the Logon with the dictionary for its BeginString;
+    // the session may use an alias of it, which its messages should carry.
+    let dict = &state.config().dict;
+    if self
+      .decoder
+      .dictionary()
+      .is_none_or(|d| d.begin_string() == dict.begin_string())
+    {
+      self.decoder.set_dictionary(dict.clone());
+    }
     self
       .decoder
       .set_parse_options(state.config().policy.parse_options());

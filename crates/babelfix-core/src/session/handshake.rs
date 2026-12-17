@@ -313,12 +313,14 @@ pub fn logon_message(session: &SessionConfig) -> Result<Message> {
   let mut body = logon.body_mut();
 
   body.set(HeartBtInt, session.heartbeat_interval.as_secs());
+  // FIXT requires DefaultApplVerID; the FIX 4 session profiles have no use
+  // for it, and their Logons do not define it (FIX Session Layer §5).
   if fix
     .get_message("A")
     .is_some_and(|m| m.is_member(fix, DefaultApplVerID))
+    && let Some(appl_ver_id) = session.dict.appl_ver_id()
   {
-    // TODO: Default application version: FIXLatest
-    body.set_raw(DefaultApplVerID, b"10");
+    body.set_raw(DefaultApplVerID, appl_ver_id.as_bytes());
   }
   body.set_raw(EncryptMethod, b"0"); // None
   Ok(logon)

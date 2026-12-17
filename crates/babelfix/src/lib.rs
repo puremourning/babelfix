@@ -49,7 +49,9 @@
 //! Dictionaries are named by version — `FIX.4.2`, `FIX.4.4`, `FIX.Latest` — and
 //! found from a message's BeginString with
 //! [`for_begin_string`](message::Dictionaries::for_begin_string), which knows
-//! FIX.Latest as `FIXT.1.1`. To use your own Orchestra files, load them with
+//! FIX.Latest as `FIXT.1.1`. `FIX.5.0SP2` is FIX.Latest under another name, for
+//! counterparties that expect `DefaultApplVerID(1137)=9` on a FIXT Logon; see
+//! [`Dictionary::alias`](message::Dictionary::alias). To use your own Orchestra files, load them with
 //! [`repository::load_orchestration`] and compile them with
 //! [`Dictionaries::new`](message::Dictionaries::new).
 //!

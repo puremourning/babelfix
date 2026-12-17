@@ -190,9 +190,12 @@ out of band.
 
 ### 11. Smaller items
 
-* `DefaultApplVerID(1137)` is hardcoded to `"10"` on outbound Logons
-  (`logon_message`, `babelfix-core/src/session/handshake.rs`), and
-  `EncryptMethod(98)` on an inbound Logon is not validated.
+* `DefaultApplVerID(1137)` on an outbound FIXT Logon is the session
+  dictionary's application version: `10` for `FIX.Latest`, `9` for the
+  `FIX.5.0SP2` alias (`Dictionary::alias`). The peer's value is not read, so
+  the application version state of *S§5.3* (message type defaults, per
+  message `ApplVerID(1128)`) is not kept. `EncryptMethod(98)` on an inbound
+  Logon is not validated.
 * Gap fills do not carry `PossDupFlag=Y`. *S§4.8.4* requires it on any message
   sent in response to a `ResendRequest`. Receivers do not generally depend on
   it, but most engines set it.

@@ -122,6 +122,13 @@ impl FixDecoder {
     self.max_frame_len
   }
 
+  /// Decode with `dict` from now on: for an acceptor that latched onto the
+  /// dictionary for the peer's BeginString, and has since learnt that the
+  /// session uses an [alias](Dictionary::alias) of it.
+  pub fn set_dictionary(&mut self, dict: Arc<Dictionary>) {
+    self.dict = Some(dict);
+  }
+
   /// The dictionary this decoder has latched onto, if it has seen a message.
   pub fn dictionary(&self) -> Option<&Arc<Dictionary>> {
     self.dict.as_ref()
