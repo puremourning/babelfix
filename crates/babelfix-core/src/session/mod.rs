@@ -104,6 +104,28 @@ pub struct SessionConfig {
 ///
 /// Rules a session never bends — sequence numbers, garbled messages, the
 /// framing a message needs to be parsed at all — are not here.
+///
+/// # Seeing what was tolerated
+///
+/// A tolerated message is parsed as well as the rules allow, which is not
+/// always as its sender meant. Each time the parser departs from the strict
+/// reading — an instance that begins without its first field, an unknown tag
+/// kept in a group — it says so in a `debug` log line, naming the fields. A
+/// message's alternate debug form, `{:#?}`, shows where each field landed:
+///
+/// ```text
+/// 555 NoLegs = 2 instance(s)
+///   [0]
+///     600 LegSymbol = A
+///     9999 ? = x
+///     624 LegSide = 1
+///   [1]
+///     ...
+/// ```
+///
+/// A message that is rejected all the same is logged at `warn` with its bytes,
+/// and its error names what ended a group early: a tag the dictionary does
+/// not define, a field out of place, or the end of the message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Policy {

@@ -213,6 +213,12 @@ impl Dictionary {
     self.tables.fields.contains_key(&tag)
   }
 
+  /// `tag` for a person to read: `NoLegs(555)`, or `tag 9999` if the
+  /// dictionary does not define it. Looked up only when displayed.
+  pub(crate) fn named(&self, tag: u32) -> Named<'_> {
+    Named(self, tag)
+  }
+
   pub(crate) fn kind(&self, tag: u32) -> FieldKind {
     self
       .tables
@@ -261,6 +267,18 @@ impl Dictionary {
     tag: u32,
   ) -> Option<GroupIdx> {
     self.group(parent).nested.get(&tag).copied()
+  }
+}
+
+/// A tag with its name: see [`Dictionary::named`].
+pub(crate) struct Named<'d>(&'d Dictionary, u32);
+
+impl std::fmt::Display for Named<'_> {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self.0.field_name(self.1) {
+      Some(name) => write!(f, "{name}({})", self.1),
+      None => write!(f, "tag {}", self.1),
+    }
   }
 }
 

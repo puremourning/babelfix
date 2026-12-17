@@ -155,12 +155,16 @@ pub struct ParseError {
   /// `MsgSeqNum(34)`, if present and readable.
   pub msg_seq_num: Option<u64>,
   /// `MsgType(35)`, if present.
-  pub msg_type: Option<String>,
+  pub msg_type: Option<Box<str>>,
   /// Whether `PossDupFlag(43)` is `Y`.
   pub poss_dup: bool,
   /// The bytes that failed to parse, as given, for diagnostics; empty when
   /// not known.
   pub wire: bytes::Bytes,
+  /// Where in [`wire`](Self::wire) parsing stopped: the start of the field
+  /// being read when the error was found — usually the one it is about — or
+  /// the end of the message for an error found there (a bad CheckSum).
+  pub offset: Option<u32>,
 }
 
 impl ParseError {
@@ -175,6 +179,7 @@ impl ParseError {
       msg_type: None,
       poss_dup: false,
       wire: bytes::Bytes::new(),
+      offset: None,
     }
   }
 
@@ -197,7 +202,26 @@ impl ParseError {
 
   /// [`wire`](Self::wire) with each SOH shown as `|`, for a log line.
   pub fn wire_display(&self) -> String {
-    String::from_utf8_lossy(&self.wire).replace('\x01', "|")
+    WireText(&self.wire).to_string()
+  }
+}
+
+/// Wire bytes for a log line, each SOH shown as `|`: formatted only when
+/// displayed, so a log line that is filtered out costs nothing.
+pub(crate) struct WireText<'a>(pub &'a [u8]);
+
+impl fmt::Display for WireText<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    use fmt::Write;
+    for chunk in self.0.utf8_chunks() {
+      for c in chunk.valid().chars() {
+        f.write_char(if c == '\x01' { '|' } else { c })?;
+      }
+      if !chunk.invalid().is_empty() {
+        f.write_char(char::REPLACEMENT_CHARACTER)?;
+      }
+    }
+    Ok(())
   }
 }
 

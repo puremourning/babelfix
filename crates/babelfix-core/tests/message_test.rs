@@ -1518,3 +1518,97 @@ fn aliases_of_your_own() {
     "FIX.Latest"
   );
 }
+
+// ---------------------------------------------------------------------------
+// Diagnostics: an error says what went wrong, by name, and where
+// ---------------------------------------------------------------------------
+
+/// A NewOrderMultileg up to its legs.
+const MULTILEG: &str = "35=AB|49=A|56=B|34=5|52=20261217-10:00:00|11=X|54=1|\
+                        60=20261217-10:00:00|40=1";
+
+/// The error for a multileg order with `legs`, and the field at its offset.
+fn multileg_err(legs: &str) -> (String, String) {
+  let wire = frame(&format!("{MULTILEG}|{legs}"));
+  let e = Message::parse(&dict(), wire.clone()).unwrap_err();
+  let at = &wire[e.offset.unwrap() as usize..];
+  let field = at.split(|&b| b == b'\x01').next().unwrap();
+  (
+    e.message.to_string(),
+    String::from_utf8_lossy(field).into_owned(),
+  )
+}
+
+/// A group short of instances says what ended it: a proprietary tag, a field
+/// of the message, or the end of the message — which tell apart a tag the
+/// dictionary lacks, a field out of place, and an instance really missing.
+#[test]
+fn a_short_group_says_what_ended_it() {
+  assert_eq!(
+    multileg_err("555=2|600=A|624=1|9999=x|600=B|624=2"),
+    (
+      "NoLegs(555) declares 2 instances but has 1: it ended at tag 9999, \
+       which the dictionary does not define"
+        .into(),
+      "9999=x".into()
+    )
+  );
+  assert_eq!(
+    multileg_err("555=2|600=A|38=5|624=1|600=B|624=2"),
+    (
+      "NoLegs(555) declares 2 instances but has 1: it ended at OrderQty(38), \
+       which is not a field of the group"
+        .into(),
+      "38=5".into()
+    )
+  );
+  let (text, field) = multileg_err("555=3|600=A|624=1|600=B|624=2");
+  assert_eq!(
+    text,
+    "NoLegs(555) declares 3 instances but has 2: the message ended"
+  );
+  assert!(field.starts_with("10="), "{field}");
+}
+
+/// Too many instances, and an instance that begins with the wrong field, are
+/// named too.
+#[test]
+fn group_errors_name_the_fields() {
+  assert_eq!(
+    multileg_err("555=1|600=A|624=1|600=B|624=2"),
+    (
+      "NoLegs(555) declares 1 instance but LegSymbol(600) begins another"
+        .into(),
+      "600=B".into()
+    )
+  );
+  assert_eq!(
+    multileg_err("555=2|624=1|600=A|624=2|600=B"),
+    (
+      "LegSide(624) begins an instance of NoLegs(555), which must begin with \
+       LegSymbol(600)"
+        .into(),
+      "624=1".into()
+    )
+  );
+}
+
+/// When unknown tags do not close groups, the group is ended by the first
+/// one it does not keep.
+#[test]
+fn a_held_unknown_tag_is_named_as_what_ended_the_group() {
+  let mut options = babelfix_core::message::ParseOptions::default();
+  options.unknown_tags_close_groups = false;
+  let e = Message::parse_with(
+    &dict(),
+    frame(&format!("{MULTILEG}|555=2|600=A|624=1|9999=x|55=S")),
+    b'\x01',
+    options,
+  )
+  .unwrap_err();
+  assert_eq!(
+    e.message,
+    "NoLegs(555) declares 2 instances but has 1: it ended at tag 9999, which \
+     the dictionary does not define"
+  );
+}
