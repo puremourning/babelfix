@@ -227,6 +227,15 @@ pub fn pump(from: &mut Peer, to: &mut Peer, now: Instant) -> Progress {
 /// Two sequenced sessions that have exchanged Logons, with the inbound policy
 /// given.
 pub fn established_with(policy: InboundPolicy) -> (Peer, Peer, Instant) {
+  established_under(policy, session())
+}
+
+/// Two sequenced sessions that have exchanged Logons under `config`, with the
+/// inbound policy given.
+pub fn established_under(
+  policy: InboundPolicy,
+  session_config: SessionConfig,
+) -> (Peer, Peer, Instant) {
   let now = Instant::now();
 
   // The initiator asks for its Logon, which is persisted and sent.
@@ -234,7 +243,7 @@ pub fn established_with(policy: InboundPolicy) -> (Peer, Peer, Instant) {
   let mut i_seq = sequencer(Resume::new(), policy);
   let mut initiator = InitiatorDriver::start(
     id("CLIENT", "SERVER"),
-    session(),
+    session_config.clone(),
     1,
     config(),
     now,
@@ -250,7 +259,7 @@ pub fn established_with(policy: InboundPolicy) -> (Peer, Peer, Instant) {
   let mut acceptor = AcceptorDriver::new(config(), now);
   acceptor.on_bytes(&wire).unwrap().expect("a Logon");
   let mut a_est = acceptor
-    .accept(session(), 1, now, &mut a_seq.sink(&mut a_app))
+    .accept(session_config, 1, now, &mut a_seq.sink(&mut a_app))
     .unwrap();
   let _ = settle(&mut a_seq, &mut a_est, &mut a_app, now);
   let wire = a_est.pending_writes().split().to_vec();
@@ -290,7 +299,14 @@ pub fn established() -> (Peer, Peer, Instant) {
 
 /// Established, and each side's synchronisation TestRequest answered.
 pub fn synchronised() -> (Peer, Peer, Instant) {
-  let (mut initiator, mut acceptor, now) = established();
+  synchronised_under(session())
+}
+
+/// Established under `config`, and each side's synchronisation TestRequest
+/// answered.
+pub fn synchronised_under(config: SessionConfig) -> (Peer, Peer, Instant) {
+  let (mut initiator, mut acceptor, now) =
+    established_under(InboundPolicy::OnDelivery, config);
   let _ = pump(&mut initiator, &mut acceptor, now);
   let _ = pump(&mut acceptor, &mut initiator, now);
   let _ = pump(&mut initiator, &mut acceptor, now);

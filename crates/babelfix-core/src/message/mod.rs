@@ -50,6 +50,7 @@ pub use edit::{BlockMut, CursorMut, GroupMut, InstanceMut};
 pub use error::{
   FieldError, FieldErrorKind, ParseError, ValueError, reject_reason,
 };
+pub use parse::ParseOptions;
 pub use path::{FieldPath, ParsePathError};
 pub use tape::{Message, Region};
 pub use typed::{MessageScope, TypedMessage};

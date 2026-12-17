@@ -249,3 +249,33 @@ fn a_garbled_message_is_recovered_across_the_pair() {
   let _ = pump(&mut acceptor, &mut initiator, now);
   assert_eq!(initiator.app.resend_requested.map(|r| r.0), Some(expected));
 }
+
+/// The session's policy reaches the decoder: group instances that do not
+/// begin with their first field are recovered by default, and rejected under
+/// strict conformance (TagValue §4.3.6.2, reason 15).
+#[test]
+fn the_session_policy_decides_whether_shuffled_group_instances_pass() {
+  use babelfix_core::session::Policy;
+  let shuffled = "453=2|447=D|448=A|452=3|447=D|448=B|452=4";
+
+  let (mut initiator, mut acceptor, now) = synchronised();
+  initiator.send(order("tolerated"), now);
+  let bad = with_fields(&initiator.take_wire(), shuffled);
+  let _ = acceptor.on_bytes(now, &bad);
+  assert_eq!(acceptor.app.app_messages, vec!["tolerated"]);
+  assert!(
+    !String::from_utf8(acceptor.take_wire())
+      .unwrap()
+      .contains("|35=3|")
+  );
+
+  let mut config = session();
+  config.policy = Policy::STRICT_CONFORMANCE;
+  let (mut initiator, mut acceptor, now) = synchronised_under(config);
+  initiator.send(order("rejected"), now);
+  let bad = with_fields(&initiator.take_wire(), shuffled);
+  let _ = acceptor.on_bytes(now, &bad);
+  assert!(acceptor.app.app_messages.is_empty());
+  let reject = String::from_utf8(acceptor.take_wire()).unwrap();
+  assert!(reject.contains("|371=447|372=D|373=15|"), "{reject}");
+}

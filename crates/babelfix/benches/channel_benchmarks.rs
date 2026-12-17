@@ -214,7 +214,7 @@ fn bench_config(fix: &Arc<Dictionary>) -> SessionConfig {
     heartbeat_interval: NO_HEARTBEATS,
     dict: fix.clone(),
     time_precision: Default::default(),
-    reject_unknown_msg_types: true,
+    policy: Default::default(),
   }
 }
 

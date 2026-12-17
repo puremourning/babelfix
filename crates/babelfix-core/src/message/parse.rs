@@ -10,6 +10,7 @@
 //! | NumInGroup matches the instances present | reason 16 |
 //! | a data field immediately follows its Length (TV §4.2.5) | enforced; its value is exactly Length bytes, SOH and all |
 //! | field order *within* a group instance (TV §4.3.6.3) | not checked: fields join an instance by membership, and an instance starts at its delimiter |
+//! | an instance starts with its delimiter (TV §4.3.6.2) | reason 15, unless [`ParseOptions::require_group_delimiter_first`] is off |
 //! | unknown tags | kept |
 //! | a tag at most once per message, or per group instance (TV §4.3.2) | not checked; see below |
 //!
@@ -46,6 +47,33 @@ pub(crate) enum Framing {
   Fragment,
 }
 
+/// Choices about rules that counterparties commonly break, for
+/// [`Message::parse_with`] and [`FixDecoder`](crate::codec::FixDecoder). The
+/// default is the TagValue rule in each case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ParseOptions {
+  /// Each group instance must begin with the group's delimiter, its first
+  /// field (TagValue §4.3.6.2); one that does not is rejected with reason 15.
+  ///
+  /// Off, an instance begins at the first member field after the NumInGroup,
+  /// or at a member field the current instance already has. That recovers
+  /// instances whose fields are merely shuffled. It cannot tell where an
+  /// instance begins when the field that begins it is absent from the one
+  /// before — `600=A|624=1|600=B` is two instances, but in
+  /// `600=A|624=2|600=B`, if the first instance has no 624, the 624 is still
+  /// read as the first instance's.
+  pub require_group_delimiter_first: bool,
+}
+
+impl Default for ParseOptions {
+  fn default() -> Self {
+    Self {
+      require_group_delimiter_first: true,
+    }
+  }
+}
+
 /// An open repeating group.
 struct Frame {
   group: GroupIdx,
@@ -57,11 +85,15 @@ struct Frame {
   count: u64,
   /// Depth of the Group entry; its instances are one deeper.
   depth: u8,
+  /// The member tags the current instance has, when instances are found by
+  /// repetition rather than by their delimiter.
+  seen: Vec<u32>,
 }
 
 struct Parser<'d> {
   dict: &'d Dictionary,
   framing: Framing,
+  options: ParseOptions,
   msg: Message,
   stack: Vec<Frame>,
   region: Region,
@@ -88,8 +120,30 @@ impl Message {
     dict: &Arc<Dictionary>,
     wire: impl Into<Bytes>,
   ) -> Result<Message, ParseError> {
-    let wire = wire.into();
-    let (msg, _) = Parser::new(dict, Framing::Strict).run(wire, SOH)?;
+    Self::parse_with(dict, wire, SOH, ParseOptions::default())
+  }
+
+  /// Parse a complete message delimited by `delimiter`, as
+  /// [`parse`](Self::parse) does for SOH and
+  /// [`parse_delimited`](Self::parse_delimited) for anything else, holding it
+  /// to the rules `options` chooses.
+  pub fn parse_with(
+    dict: &Arc<Dictionary>,
+    wire: impl Into<Bytes>,
+    delimiter: u8,
+    options: ParseOptions,
+  ) -> Result<Message, ParseError> {
+    if delimiter != SOH {
+      return Self::parse_copy(
+        dict,
+        &wire.into(),
+        delimiter,
+        Framing::Strict,
+        options,
+      );
+    }
+    let (msg, _) =
+      Parser::new(dict, Framing::Strict, options).run(wire.into(), SOH)?;
     Ok(msg)
   }
 
@@ -106,7 +160,13 @@ impl Message {
     bytes: &[u8],
     delimiter: u8,
   ) -> Result<Message, ParseError> {
-    Self::parse_copy(dict, bytes, delimiter, Framing::Strict)
+    Self::parse_copy(
+      dict,
+      bytes,
+      delimiter,
+      Framing::Strict,
+      ParseOptions::default(),
+    )
   }
 
   /// Parse a fragment of a message as a person would type it: `35=D|55=X|...`,
@@ -121,7 +181,13 @@ impl Message {
     bytes: &[u8],
     delimiter: u8,
   ) -> Result<Message, ParseError> {
-    Self::parse_copy(dict, bytes, delimiter, Framing::Fragment)
+    Self::parse_copy(
+      dict,
+      bytes,
+      delimiter,
+      Framing::Fragment,
+      ParseOptions::default(),
+    )
   }
 
   fn parse_copy(
@@ -129,13 +195,14 @@ impl Message {
     bytes: &[u8],
     delimiter: u8,
     framing: Framing,
+    options: ParseOptions,
   ) -> Result<Message, ParseError> {
     let mut buf = BytesMut::from(bytes);
     // A fragment may stop without a final delimiter.
     if framing == Framing::Fragment && buf.last() != Some(&delimiter) {
       buf.extend_from_slice(&[delimiter]);
     }
-    let mut parser = Parser::new(dict, framing);
+    let mut parser = Parser::new(dict, framing, options);
     parser.terminators = Some(Vec::new());
     let (mut msg, terminators) = parser.run(buf.clone().freeze(), delimiter)?;
     if delimiter != SOH {
@@ -155,10 +222,15 @@ impl Message {
 }
 
 impl<'d> Parser<'d> {
-  fn new(dict: &'d Arc<Dictionary>, framing: Framing) -> Self {
+  fn new(
+    dict: &'d Arc<Dictionary>,
+    framing: Framing,
+    options: ParseOptions,
+  ) -> Self {
     Self {
       dict,
       framing,
+      options,
       msg: Message {
         dict: dict.clone(),
         msg_def: None,
@@ -459,8 +531,19 @@ impl<'d> Parser<'d> {
 
     let dict = self.dict;
     // Which open group, if any, does this field belong to?
-    while let Some(frame) = self.stack.last() {
+    while let Some(frame) = self.stack.last_mut() {
       let def = dict.group(frame.group);
+      if !self.options.require_group_delimiter_first
+        && (tag == def.delimiter || def.members.contains_key(&tag))
+      {
+        // Instances are found by repetition: a member the current instance
+        // already has begins the next.
+        if frame.instance.is_none() || frame.seen.contains(&tag) {
+          self.start_instance(tag)?;
+        }
+        self.stack.last_mut().expect("open").seen.push(tag);
+        break;
+      }
       if tag == def.delimiter {
         self.start_instance(tag)?;
         break;
@@ -553,6 +636,7 @@ impl<'d> Parser<'d> {
             declared,
             count: 0,
             depth,
+            seen: Vec::new(),
           });
         }
       }
@@ -604,6 +688,7 @@ impl<'d> Parser<'d> {
     }
     frame.count += 1;
     frame.instance = Some(tape_len);
+    frame.seen.clear();
     let depth = frame.depth + 1;
     self.msg.tape.push(Entry {
       kind: Kind::Instance,

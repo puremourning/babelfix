@@ -33,6 +33,15 @@ deviations:
 | `TestMessageIndicator(464)` validation | S§4.3.2 |
 | `MaxMessageSize(383)` negotiation | S§4.3.6 |
 
+## Policy
+
+Some rules are commonly broken by counterparties that otherwise work, and a
+session can be told to let them pass: `SessionConfig::policy`, a
+`session::Policy` of one flag per rule. `Policy::STRICT_CONFORMANCE` applies
+every rule as the specification states it; `Policy::TOLERANT`, the default,
+relaxes them all. Where a rule below depends on the policy, it says so. The
+deviations listed are those that remain under `STRICT_CONFORMANCE`.
+
 ## Deviations
 
 ### 1. SequenceReset-Reset is unsupported — **M**
@@ -73,11 +82,13 @@ in `NextNumIn`, when:
 
 | Condition | `SessionRejectReason(373)` | Reference |
 |---|---|---|
-| Parse errors: empty value, tag out of order, data field misplaced, `NumInGroup` count wrong, group out of order | 4, 6, 14, 15, 16 | TC 14g, 14i, 14j |
+| Parse errors: empty value, tag out of order, data field misplaced, `NumInGroup` count wrong | 4, 6, 14, 16 | TC 14g, 14j |
+| A group instance not starting with its first field, under `Policy::require_group_delimiter_first` | 15 | TC 14i |
 | A field the session reads is missing or malformed (`TestReqID`, `BeginSeqNo`, `EndSeqNo`, `NewSeqNo`, `GapFillFlag`) | 1, 5, 6 | TC 14b |
 | A `ResendRequest` range that cannot be satisfied | 5 | |
 | Gap fill not advancing the sequence number | 5 | TC 10e |
-| `MsgType(35)` not in the dictionary (see `SessionConfig::reject_unknown_msg_types`) | 11 | TC 2q |
+| `MsgType(35)` not in the dictionary, under `Policy::reject_unknown_msg_types` | 11 | TC 2q |
+| Tag appears more than once, group fields out of order, under `Policy::validate_strict` | 13, 15 | TC 14h |
 
 A rejectable message beyond `NextNumIn` is treated as a gap, and rejected when
 it is resent. One without a readable `MsgSeqNum` ends the session (item 7).
@@ -92,11 +103,9 @@ Still missing:
 | SequenceReset-Reset lowering the sequence number | 5 | TC 11c |
 | CompID problem | 9 | TC 2k |
 | `SendingTime(52)` accuracy | 10 | TC 2o, 2f |
-| Tag appears more than once | 13 | TC 14h |
 
-The duplicate tag rule (13), and field order within a group instance (15), are
-not checked unless the application calls `validate_strict`; nor is a message
-checked against its dictionary definition for required fields.
+A message is not checked against its dictionary definition for required
+fields.
 
 ### 4. `OrigSendingTime(122)` is not checked on a possible duplicate — **M**
 

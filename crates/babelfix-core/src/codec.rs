@@ -33,7 +33,9 @@ use bytes::BytesMut;
 use tracing::debug;
 
 use crate::Result;
-use crate::message::{Dictionaries, Dictionary, Message, ParseError};
+use crate::message::{
+  Dictionaries, Dictionary, Message, ParseError, ParseOptions,
+};
 
 /// The field separator FIX uses on the wire: ASCII SOH.
 pub const SOH: u8 = crate::message::SOH;
@@ -55,6 +57,7 @@ pub struct FixDecoder {
   delimiter: u8,
   dict: Option<Arc<Dictionary>>,
   max_frame_len: usize,
+  options: ParseOptions,
 }
 
 impl FixDecoder {
@@ -69,6 +72,7 @@ impl FixDecoder {
       delimiter: delimiter.unwrap_or(SOH),
       dict: None,
       max_frame_len: DEFAULT_MAX_FRAME_LEN,
+      options: ParseOptions::default(),
     }
   }
 
@@ -84,6 +88,7 @@ impl FixDecoder {
       delimiter: delimiter.unwrap_or(SOH),
       dict: Some(dict),
       max_frame_len: DEFAULT_MAX_FRAME_LEN,
+      options: ParseOptions::default(),
     }
   }
 
@@ -93,6 +98,23 @@ impl FixDecoder {
   pub fn with_max_frame_len(mut self, max: usize) -> Self {
     self.max_frame_len = max;
     self
+  }
+
+  /// Parse each frame under `options`, rather than the defaults.
+  pub fn with_parse_options(mut self, options: ParseOptions) -> Self {
+    self.options = options;
+    self
+  }
+
+  /// Change the options for frames decoded from now on: for a decoder that
+  /// learns which session it serves after it has started.
+  pub fn set_parse_options(&mut self, options: ParseOptions) {
+    self.options = options;
+  }
+
+  /// The options each frame is parsed under.
+  pub fn parse_options(&self) -> ParseOptions {
+    self.options
   }
 
   /// The largest frame this decoder accepts.
@@ -157,11 +179,7 @@ impl FixDecoder {
     };
 
     let bytes = data.split_to(frame.len).freeze();
-    let msg = if self.delimiter == SOH {
-      Message::parse(&dict, bytes)?
-    } else {
-      Message::parse_delimited(&dict, &bytes, self.delimiter)?
-    };
+    let msg = Message::parse_with(&dict, bytes, self.delimiter, self.options)?;
 
     debug!("Decoded FIX message: {msg}");
     Ok(Some(msg))

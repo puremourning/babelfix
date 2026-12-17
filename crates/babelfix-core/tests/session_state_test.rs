@@ -21,8 +21,8 @@ use babelfix_schema::fields::{
 use babelfix_schema::tags;
 use fix::message::{Dictionaries, Dictionary, Message, ParseError};
 use fix::session::{
-  Command, Event, Progress, SessionConfig, SessionIdentifier, SessionOutput,
-  SessionState, Unstamped,
+  Command, Event, Policy, Progress, SessionConfig, SessionIdentifier,
+  SessionOutput, SessionState, Unstamped,
 };
 
 static DICTS: LazyLock<Arc<Dictionaries>> =
@@ -1065,11 +1065,37 @@ fn a_sequence_reset_reset_logs_out() {
   assert_eq!(h.out.sent_types(), vec!["5"]);
 }
 
-/// A MsgType the dictionary does not define is rejected (§4.5.4) unless the
-/// session is configured to pass it on.
+/// Established under `policy`.
+fn established_with(policy: Policy) -> (Harness, Instant) {
+  let start = Instant::now();
+  let mut h = Harness::new(start);
+  let mut config = h.state.config().clone();
+  config.policy = policy;
+  h.state = SessionState::new(h.state.session_id().clone(), config, 1, start);
+  h.logon(start);
+  h.out.take_sent();
+  h.out.events.clear();
+  (h, start)
+}
+
+/// The default is tolerant: a MsgType the dictionary does not define reaches
+/// the application.
 #[test]
-fn an_unknown_msg_type_is_rejected_unless_configured_otherwise() {
+fn the_default_policy_delivers_an_unknown_msg_type() {
   let (mut h, start) = established();
+
+  let _ = h.message(inbound("ZZ", 2), start);
+  assert!(h.out.sent.is_empty());
+  assert!(h.out.events.contains(&Seen::MessageReceived {
+    seq_num: 2,
+    msg_type: "ZZ".into()
+  }));
+}
+
+/// Strictly, it is rejected (§4.5.4).
+#[test]
+fn strict_conformance_rejects_an_unknown_msg_type() {
+  let (mut h, start) = established_with(Policy::STRICT_CONFORMANCE);
 
   assert_eq!(h.message(inbound("ZZ", 2), start), Progress::Continue);
   assert!(
@@ -1078,20 +1104,48 @@ fn an_unknown_msg_type_is_rejected_unless_configured_otherwise() {
     h.out.rejects[0]
   );
   assert_eq!(h.state.next_in_seq_num(), 3);
+}
 
-  let start = Instant::now();
-  let mut h = Harness::new(start);
-  let mut config = h.state.config().clone();
-  config.reject_unknown_msg_types = false;
-  h.state = SessionState::new(h.state.session_id().clone(), config, 1, start);
-  h.logon(start);
-  h.out.take_sent();
-  let _ = h.message(inbound("ZZ", 2), start);
-  assert!(h.out.sent.is_empty());
-  assert!(h.out.events.contains(&Seen::MessageReceived {
-    seq_num: 2,
-    msg_type: "ZZ".into()
-  }));
+/// A duplicated tag is accepted by default, and rejected under strict
+/// conformance (TagValue §4.3.2, reason 13).
+#[test]
+fn strict_conformance_rejects_a_duplicate_tag() {
+  let duplicated =
+    || inbound_with("D", 2, &[(tags::ClOrdID, "a"), (tags::Symbol, "X")]);
+  // Message editing will not duplicate a tag, so splice one into the wire.
+  let dup = || {
+    let wire = String::from_utf8(duplicated().to_bytes().to_vec()).unwrap();
+    let body = wire.replace("\x0155=X\x01", "\x0155=X\x0155=Y\x01");
+    let start = body.find("\x0135=").unwrap() + 1;
+    let end = body.find("\x0110=").unwrap() + 1;
+    let inner = &body[start..end];
+    let mut msg =
+      format!("8=FIX.4.4\x019={}\x01{inner}", inner.len()).into_bytes();
+    let sum: u32 = msg.iter().map(|&b| b as u32).sum();
+    msg.extend_from_slice(format!("10={:03}\x01", sum % 256).as_bytes());
+    Message::parse(&fix44(), msg).unwrap()
+  };
+
+  let (mut h, start) = established();
+  let _ = h.message(dup(), start);
+  assert!(h.out.rejects.is_empty());
+  assert_eq!(
+    h.out
+      .events
+      .iter()
+      .filter(|e| matches!(e, Seen::MessageReceived { .. }))
+      .count(),
+    1
+  );
+
+  let (mut h, start) = established_with(Policy::STRICT_CONFORMANCE);
+  let _ = h.message(dup(), start);
+  assert!(
+    h.out.rejects[0].contains("|45=2|371=55|372=D|373=13|"),
+    "{}",
+    h.out.rejects[0]
+  );
+  assert_eq!(h.state.next_in_seq_num(), 3);
 }
 
 /// A second ResendRequest while one is being answered waits its turn, rather

@@ -52,8 +52,9 @@ use jiff::Timestamp;
 use crate::codec::{FixDecoder, FixEncoder};
 use crate::message::{Dictionaries, Message};
 use crate::session::{
-  AcceptorHandshake, Command, Event, EventSink, InitiatorHandshake, Progress,
-  SessionConfig, SessionIdentifier, SessionOutput, SessionState, Unstamped,
+  AcceptorHandshake, Command, Event, EventSink, InitiatorHandshake, Policy,
+  Progress, SessionConfig, SessionIdentifier, SessionOutput, SessionState,
+  Unstamped,
 };
 use crate::{Error, Result};
 
@@ -136,7 +137,10 @@ impl Plumbing {
 
   /// Carry everything into the session, including bytes that arrived alongside
   /// the Logon. Delivering those is [`EstablishedDriver::start`]'s job.
-  fn into_session(self, state: SessionState) -> Box<SessionDriver> {
+  fn into_session(mut self, state: SessionState) -> Box<SessionDriver> {
+    self
+      .decoder
+      .set_parse_options(state.config().policy.parse_options());
     Box::new(SessionDriver {
       state,
       decoder: self.decoder,
@@ -176,7 +180,8 @@ impl InitiatorDriver {
       config.delimiter,
       session.dict.clone(),
     )
-    .with_max_frame_len(config.max_frame_len);
+    .with_max_frame_len(config.max_frame_len)
+    .with_parse_options(session.policy.parse_options());
     let mut plumbing = Plumbing::new(config, decoder);
 
     let logon_timeout = plumbing.config.logon_timeout;
@@ -334,9 +339,15 @@ pub struct AcceptorDriver {
 
 impl AcceptorDriver {
   /// Answer a connection. Nothing is sent until the peer identifies itself.
+  ///
+  /// Until it does there is no session, and so no
+  /// [`Policy`]: the Logon is parsed tolerantly, since
+  /// a Logon that cannot be parsed can only be met by closing the connection.
+  /// The session's own policy applies from the next message.
   pub fn new(config: DriverConfig, now: Instant) -> Self {
     let decoder = FixDecoder::new(config.dicts.clone(), config.delimiter)
-      .with_max_frame_len(config.max_frame_len);
+      .with_max_frame_len(config.max_frame_len)
+      .with_parse_options(Policy::TOLERANT.parse_options());
     let handshake = AcceptorHandshake::new(config.logon_timeout, now);
     Self {
       handshake,
@@ -432,9 +443,11 @@ impl SessionDriver {
     clock: Clock,
   ) -> Self {
     let dict = state.config().dict.clone();
+    let options = state.config().policy.parse_options();
     Self {
       state,
-      decoder: FixDecoder::with_dictionary(dicts, delimiter, dict),
+      decoder: FixDecoder::with_dictionary(dicts, delimiter, dict)
+        .with_parse_options(options),
       encoder: FixEncoder::new(delimiter),
       in_buf: BytesMut::with_capacity(8192),
       out_buf: BytesMut::with_capacity(8192),

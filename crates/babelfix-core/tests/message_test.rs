@@ -1259,3 +1259,69 @@ fn the_decoder_resynchronises_on_the_next_frame() {
   buf.extend_from_slice(&frame("35=0|34=4")[1..]);
   assert_eq!(d.decode(&mut buf).unwrap().unwrap().msg_type(), "0");
 }
+
+// ---------------------------------------------------------------------------
+// Tolerating group instances that do not start with their delimiter
+// ---------------------------------------------------------------------------
+
+fn tolerant(body: &str) -> Result<Message, ParseError> {
+  let mut options = babelfix_core::message::ParseOptions::default();
+  options.require_group_delimiter_first = false;
+  Message::parse_with(&dict(), frame(body), b'\x01', options)
+}
+
+/// Instances whose fields are shuffled are rejected by default, and recovered
+/// when tolerated: a field the current instance already has begins the next.
+#[test]
+fn group_instances_found_by_repetition_when_tolerated() {
+  let body =
+    "35=D|11=a|453=2|447=D|448=A|452=3|452=4|448=B|447=D|55=S|54=1|40=1";
+  assert_eq!(
+    parse_err(body).reject_reason,
+    Some(reject_reason::REPEATING_GROUP_FIELDS_OUT_OF_ORDER)
+  );
+
+  let msg = tolerant(body).unwrap();
+  let parties = msg.body().group(NoPartyIDs);
+  assert_eq!(parties.len(), 2);
+  let ids: Vec<_> = parties
+    .iter()
+    .map(|p| p.req(PartyID).unwrap().to_string())
+    .collect();
+  assert_eq!(ids, ["A", "B"]);
+  assert_eq!(
+    parties.get(1).unwrap().req(PartyRole).unwrap(),
+    PartyRole::ClearingFirm
+  );
+  assert_eq!(msg.body().req(Symbol).unwrap(), "S");
+
+  // Re-encoding keeps the order the fields arrived in.
+  assert!(
+    piped(&msg).contains("|453=2|447=D|448=A|452=3|452=4|448=B|447=D|55=S|")
+  );
+}
+
+/// A nested group belongs to the instance it follows, and the outer instance
+/// still ends where an outer field repeats.
+#[test]
+fn tolerated_instances_with_a_nested_group() {
+  let msg = tolerant(
+    "35=D|11=a|453=2|447=D|448=A|802=2|523=x|803=1|523=y|803=2|447=D|448=B|55=S|54=1|40=1",
+  )
+  .unwrap();
+  let parties = msg.body().group(NoPartyIDs);
+  assert_eq!(parties.len(), 2);
+  assert_eq!(parties.get(0).unwrap().group(NoPartySubIDs).len(), 2);
+  assert_eq!(parties.get(1).unwrap().req(PartyID).unwrap(), "B");
+}
+
+/// Tolerance does not extend to the count: one instance too many or too few
+/// is still reason 16.
+#[test]
+fn tolerated_instances_are_still_counted() {
+  let e = tolerant("35=D|11=a|453=1|447=D|448=A|447=D|448=B|55=S").unwrap_err();
+  assert_eq!(
+    e.reject_reason,
+    Some(reject_reason::INCORRECT_NUM_IN_GROUP_COUNT)
+  );
+}

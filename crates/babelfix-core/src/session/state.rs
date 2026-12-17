@@ -967,6 +967,9 @@ impl SessionState {
     now: Instant,
     out: &mut impl SessionOutput,
   ) -> Fallible<Progress> {
+    if self.config.policy.validate_strict {
+      msg.validate_strict()?;
+    }
     match msg.msg_type() {
       "A" => {
         // we already mostly handled this
@@ -1039,7 +1042,8 @@ impl SessionState {
         // Nothing to do for other admin messages.
       }
       msg_type => {
-        if msg.msg_def.is_none() && self.config.reject_unknown_msg_types {
+        if msg.msg_def.is_none() && self.config.policy.reject_unknown_msg_types
+        {
           return Err(
             Rejection {
               reason: reject_reason::INVALID_MSG_TYPE,
@@ -1178,6 +1182,17 @@ impl From<FieldError> for Fault {
       reason: e.reject_reason(),
       ref_tag: Some(e.tag),
       text: e.to_string().into(),
+    })
+  }
+}
+
+/// A rule [`Message::validate_strict`] holds the message to was broken.
+impl From<ParseError> for Fault {
+  fn from(e: ParseError) -> Self {
+    Fault::Reject(Rejection {
+      reason: e.reject_reason.unwrap_or(reject_reason::OTHER),
+      ref_tag: e.tag,
+      text: e.message,
     })
   }
 }
