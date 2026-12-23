@@ -5,7 +5,7 @@
 //! unsigned, that refuses it: with a DontKnowTrade(35=Q), not a session
 //! Reject(35=3). Run with `cargo test -p babelfix --features decimix`.
 #![cfg(feature = "decimix")]
-#![allow(dead_code, unused_imports, unused_variables)]
+#![allow(dead_code, unused_imports, unused_macros, unused_variables)]
 
 use babelfix as fix;
 use std::sync::Arc;
